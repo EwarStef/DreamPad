@@ -32,4 +32,4 @@ its own browser data; Edge may offer to import or sync data.
 This extension does not configure a VPN, firewall or router, and it does not
 prove that your admin endpoint is isolated from other networks. Never bypass
 certificate warnings. This package contains no server-specific configuration.
-The source is licensed under MIT; see licenses/MIT.txt.
+The source is licensed under GPL-3.0-or-later; see licenses/GPL-3.0.txt.

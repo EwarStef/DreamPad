@@ -19,7 +19,7 @@ def build_color_picker_package() -> bytes:
         "id": "dreampad.color-picker", "version": "1.0.5", "name": "Screen Color Picker",
         "author": "DreamApp",
         "description": "Display the color under the cursor and its contrasting six-digit hexadecimal value.",
-        "license": "MIT",
+        "license": "GPL-3.0-or-later",
     }
     actions = {"schema_version": 1, "actions": [{
         "id": "sample-screen-color", "name": "Pick screen color", "category": "Screen",
@@ -37,7 +37,7 @@ def build_color_picker_package() -> bytes:
         archive.write(ROOT / "examples" / "integrations" / "Montserrat-Bold.ttf", "assets/Montserrat-Bold.ttf")
         archive.write(ROOT / "desktop" / "dreampad" / "assets" / "icons" / "color-picker.png",
                       "assets/color-picker.png")
-        archive.write(ROOT / "LICENSE", "licenses/MIT.txt")
+        archive.write(ROOT / "LICENSE", "licenses/GPL-3.0.txt")
         archive.write(ROOT / "examples" / "integrations" / "Montserrat-OFL.txt", "licenses/Montserrat-OFL.txt")
     data = buffer.getvalue()
     read_package(data)

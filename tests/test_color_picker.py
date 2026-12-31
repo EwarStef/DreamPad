@@ -38,7 +38,7 @@ def test_color_picker_package_is_valid_action_extension():
         ROOT / "examples" / "integrations" / "Montserrat-Bold.ttf"
     ).read_bytes()
     assert "licenses/Montserrat-OFL.txt" in package.files
-    assert "licenses/MIT.txt" in package.files
+    assert "licenses/GPL-3.0.txt" in package.files
 
 
 @pytest.mark.parametrize(

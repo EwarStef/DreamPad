@@ -7,7 +7,7 @@ name = "dreampad"
 version = "0.3.0"
 description = "DreamPad desktop profile manager"
 readme = "README.md"
-license = "MIT"
+license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = [

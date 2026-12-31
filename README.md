@@ -61,4 +61,21 @@ and [user guide](USER_GUIDE.md). See [contributing](CONTRIBUTING.md) and
 [developer guide](DEVELOPER_GUIDE.md) for development. The proposed plugin API
 is described in [plugin development](PLUGIN_DEVELOPMENT_GUIDE.md).
 
-Licensed under the [MIT License](LICENSE).
+## License
+
+Copyright (C) 2026 DreamPad contributors
+
+DreamPad is free software: you can redistribute it and/or modify it under the
+terms of the [GNU General Public License](LICENSE) as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version. It is distributed without any warranty; without even the implied
+warranty of merchantability or fitness for a particular purpose.
+
+Third-party material keeps its own license:
+
+- FreeCAD artwork: see its [notice](desktop/dreampad/assets/freecad/NOTICE.txt).
+- Montserrat font and the bitmap fonts generated from it: SIL Open Font License
+  1.1, see [the license text](firmware/src/LICENSE-Montserrat-OFL.txt).
+
+DreamApp 0.3.0 and earlier public sources were released under the MIT License
+and remain available under it.

@@ -29,7 +29,7 @@ def build_admin_panel_package():
             "Experimental private admin-panel launcher for Windows and Microsoft Edge. "
             "Requires Python 3.12 and manual configuration; see NOTICE.txt in the package."
         ),
-        "license": "MIT",
+        "license": "GPL-3.0-or-later",
     }
     buffer = BytesIO()
     with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
@@ -37,7 +37,7 @@ def build_admin_panel_package():
         archive.writestr("profile.json", encode([profile]))
         archive.write(ROOT / "examples" / "integrations" / "admin_panel.py", "assets/admin_panel.py")
         archive.write(ROOT / "marketplace" / "admin_panel_notice.txt", "NOTICE.txt")
-        archive.write(ROOT / "LICENSE", "licenses/MIT.txt")
+        archive.write(ROOT / "LICENSE", "licenses/GPL-3.0.txt")
     package = buffer.getvalue()
     read_package(package)
     return package

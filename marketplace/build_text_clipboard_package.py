@@ -17,7 +17,7 @@ def build_text_clipboard_package() -> bytes:
     manifest = {
         "schema_version": 1, "kind": "action", "price": "free",
         "id": "dreampad.text-clipboard", "version": "1.0.0", "name": "Text Clipboard",
-        "author": "DreamApp", "license": "MIT",
+        "author": "DreamApp", "license": "GPL-3.0-or-later",
         "description": "Copy and paste text in independent button slots. Long press clears a slot.",
     }
     actions = {"schema_version": 1, "actions": [{
@@ -33,7 +33,7 @@ def build_text_clipboard_package() -> bytes:
         archive.write(ROOT / "desktop" / "dreampad" / "shortcuts.py", "assets/shortcuts.py")
         archive.write(ROOT / "examples" / "integrations" / "text-clipboard.png", "assets/text-clipboard.png")
         archive.write(ROOT / "examples" / "integrations" / "text-clipboard.svg", "source/text-clipboard.svg")
-        archive.write(ROOT / "LICENSE", "licenses/MIT.txt")
+        archive.write(ROOT / "LICENSE", "licenses/GPL-3.0.txt")
         archive.writestr(
             "NOTICE.txt",
             "Text Clipboard\n\n"

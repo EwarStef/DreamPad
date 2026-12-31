@@ -72,9 +72,9 @@ def test_admin_panel_package_contains_integration_without_private_configuration(
     assert package.profile.executables == ("dreampad.exe",)
     assert not package.profile.auto_switch
     assert package.profile.buttons[0].script_path == "assets/admin_panel.py"
-    assert set(package.files) == {"assets/admin_panel.py", "NOTICE.txt", "licenses/MIT.txt"}
+    assert set(package.files) == {"assets/admin_panel.py", "NOTICE.txt", "licenses/GPL-3.0.txt"}
     assert b"config.json" in package.files["NOTICE.txt"]
-    assert package.files["licenses/MIT.txt"] == (path.parent.parent / "LICENSE").read_bytes()
+    assert package.files["licenses/GPL-3.0.txt"] == (path.parent.parent / "LICENSE").read_bytes()
 
     profile_path = tmp_path / "profiles.json"
     original = [new_profile("Home")]

@@ -227,7 +227,7 @@ The experimental Admin Panel profile can be exported for review with:
 python marketplace\build_admin_panel_package.py C:\path\admin-panel.zip
 ```
 
-The ZIP includes `NOTICE.txt` with setup instructions and `licenses/MIT.txt`.
+The ZIP includes `NOTICE.txt` with setup instructions and `licenses/GPL-3.0.txt`.
 Before using it, create `%LOCALAPPDATA%\DreamPad\AdminPanel\config.json` for
 your own server, for example:
 
