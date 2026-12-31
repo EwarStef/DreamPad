@@ -1,0 +1,35 @@
+DreamApp Admin Panel extension - experimental
+
+Requirements
+- Windows, Microsoft Edge and a separately installed Python 3.12 interpreter
+  for the installed DreamApp; a connected DreamPad with integration support.
+- A private admin endpoint reachable from this computer over the LAN or an
+  already configured VPN, with a trusted TLS certificate for its DNS hostname.
+- A trusted extension: integration scripts run as your Windows user and are
+  not sandboxed.
+
+Setup
+1. Create %LOCALAPPDATA%\DreamPad\AdminPanel\config.json in UTF-8. Replace
+   the example values with your own lowercase DNS hostname, private IPv4
+   address and port:
+
+   {"host": "admin.example.com", "address": "192.168.1.10", "port": 18763}
+
+   Do not include passwords. The server must serve /admin/ over HTTPS. Public
+   and loopback addresses are not supported.
+2. Install the ZIP in DreamApp. If dreampad.exe is assigned to another profile,
+   installation requires approval to transfer that association.
+3. Select the Admin Panel profile, send its page to the device and keep
+   DreamApp in the foreground when pressing the Admin Panel button.
+
+The button checks the certificate and hostname before opening the panel in a
+separate Edge user-data directory. Only the configured hostname is mapped to
+the private address in that Edge instance, but the mapping affects every port
+on that host. Edge DNS settings and system DNS are not changed. Check Secure
+DNS in the separate Edge profile if you need it enabled. The profile stores
+its own browser data; Edge may offer to import or sync data.
+
+This extension does not configure a VPN, firewall or router, and it does not
+prove that your admin endpoint is isolated from other networks. Never bypass
+certificate warnings. This package contains no server-specific configuration.
+The source is licensed under MIT; see licenses/MIT.txt.

@@ -1,0 +1,33 @@
+dependencies:
+  espressif/esp-lib-utils:
+    component_hash: 9e81fa27e3a8292bed95d91754ebcb8f27f47117328b0b646446f29fc5a847fb
+    source:
+      service_url: https://api.components.espressif.com/
+      type: service
+    version: 0.2.3
+  espressif/esp32_display_panel:
+    component_hash: 549c39bcd63ea928b0a72b5b168f40f55509db4504c3da7354a94a55ae365865
+    source:
+      service_url: https://api.components.espressif.com/
+      type: service
+    version: 2.0.0
+  espressif/esp32_io_expander:
+    component_hash: 66fd4eaea5203910d5d4306e9edf18df13e089010dfbc852380ec1d869d76b2f
+    source:
+      service_url: https://api.components.espressif.com/
+      type: service
+    version: 2.0.0
+  idf:
+    component_hash: null
+    source:
+      type: idf
+    version: 5.4.0
+  lvgl/lvgl:
+    component_hash: 096c69af22eaf8a2b721e3913da91918c5e6bf1a762a113ec01f401aa61337a0
+    source:
+      service_url: https://api.components.espressif.com/
+      type: service
+    version: 9.2.2
+manifest_hash: 31f0f945a4be7c6d592555b646707526af05d46ec3f65f2291a395d1f42bc5cc
+target: esp32s3
+version: 1.0.0

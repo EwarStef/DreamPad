@@ -1,0 +1,34 @@
+FreeCAD artwork used by the FreeCAD shortcut preset
+
+Source: FreeCAD 1.1.4, commit 4fd3bf320d9566a27e60069fc8387448aaa3a094
+https://github.com/FreeCAD/FreeCAD/tree/4fd3bf320d9566a27e60069fc8387448aaa3a094
+Individual upstream paths are listed in sources.txt. Original SVG files,
+including their author and license metadata, are provided in source/.
+The PNG files are rasterized 256 x 256 versions of those SVG files.
+
+The FreeCAD artwork is distributed under LGPL 2.1 or later, except where
+individual SVG metadata specifies otherwise. The SpreadsheetStyleBold,
+SpreadsheetStyleItalic and SpreadsheetStyleUnderline SVGs declare public
+domain. zoom-all.svg is attributed to Martin Ruskov (Tango icons) and
+declares CC BY-SA 4.0; its PNG derivative is also distributed under
+CC BY-SA 4.0. The following added artwork contains CC BY-SA 4.0 license
+metadata; the corresponding PNG derivatives are distributed under CC BY-SA 4.0:
+
+- Draft_Edit: wmayer, Alexander Gryson.
+- Draft_Ellipse: Yorik van Havre, Alexander Gryson.
+- Draft_Label: FreeCAD contributors (no creator named in the SVG).
+- Part_Thickness: vocx, Alexander Gryson, Stefan Tröger.
+- Sketcher_ValidateSketch: vocx, Alexander Gryson.
+- Spreadsheet, SpreadsheetAlignBottom, SpreadsheetAlignCenter,
+  SpreadsheetAlignLeft, SpreadsheetAlignRight, SpreadsheetAlignTop,
+  SpreadsheetAlignVCenter, SpreadsheetMergeCells, SpreadsheetSplitCell:
+  Eivind Kvedalen, Alexander Gryson.
+- SpreadsheetExport, SpreadsheetImport: maxwxyz.
+
+Std_RandomColor.svg credits bitacovir and contains CC BY-SA 2.0 metadata;
+its PNG derivative is distributed under CC BY-SA 2.0:
+https://creativecommons.org/licenses/by-sa/2.0/
+
+Some SVGs also state LGPL2+ in their rights metadata; both statements are
+retained in the originals. The LGPL and CC BY-SA license texts are included
+here.
