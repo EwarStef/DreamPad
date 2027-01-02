@@ -1,6 +1,15 @@
 #include "../src/health_protocol.hpp"
 #include "../src/health_format.hpp"
 
+using health_format::disk_row;
+using health_format::DiskRow;
+static_assert(disk_row(0, true, true, 2, true) == DiskRow::keep_until_detail);
+static_assert(disk_row(1, true, true, 1, true) == DiskRow::hide);
+static_assert(disk_row(0, true, false, 0, true) == DiskRow::unavailable);
+static_assert(disk_row(0, true, true, 0, true) == DiskRow::empty);
+static_assert(disk_row(0, true, true, 1, false) == DiskRow::hide); // Do not retain a placeholder.
+static_assert(disk_row(0, false, false, 0, true) == DiskRow::hide);
+
 static_assert(health_format::decimal_gb_hundredths(0) == 0);
 static_assert(health_format::decimal_gb_hundredths(1) == 0);
 static_assert(health_format::decimal_gb_hundredths(4) == 0);

@@ -14,7 +14,7 @@
 
 class DemoUI {
 public:
-    using PageRequest = bool (*)(void*, const char*, std::size_t);
+    using PageRequest = bool (*)(void*, const char*, std::size_t, const char*);
     using ButtonPress = bool (*)(void*, const char*, std::size_t);
     using VolumeChange = bool (*)(void*, const char*, unsigned int);
     using VolumeMute = bool (*)(void*, const char*, bool);
@@ -23,15 +23,36 @@ public:
     using HomeRequest = bool (*)(void*, const char*);
     using FooterRequest = bool (*)(void*, const char*, const char*, std::size_t);
     using BrightnessChange = void (*)(void*, unsigned);
+    using NavigationClick = void (*)(void*, const char*);
     explicit DemoUI(uint8_t* icons) : icons_(icons) {}
     void create(lv_obj_t* screen);
-    void set_profile_page(const ProfilePageProtocol& page, std::string_view transfer_id);
+    void set_profile_page(const ProfilePageProtocol& page, std::string_view transfer_id,
+                          bool speculative = false, bool bitmap_backed = false);
+    void confirm_staged_profile_page(std::string_view transfer_id);
+    void set_local_navigation_pending(bool pending);
     void set_disconnected();
+    void set_boot_message(const char* message);
+    void set_bitmap_capture(bool active);
+    void show_bitmap(const uint8_t* pixels);
+    void hide_bitmap();
     std::string_view current_profile_transfer() const
     {
         return profile_active_ ? std::string_view(profile_transfer_id_.data()) : std::string_view{};
     }
-    void set_clock(bool valid, uint32_t seconds);
+    bool set_clock(bool valid, uint32_t seconds);
+    bool staged_home_page() const { return staged_profile_page_ && home_; }
+#if DREAMPAD_IDLE_REDRAW
+    bool home_clock_area(lv_area_t& area, int& minute) const {
+        if (!profile_active_ || !home_ || staged_profile_page_ || !home_clock_ ||
+            lv_obj_has_flag(home_card_, LV_OBJ_FLAG_HIDDEN)) return false;
+        lv_obj_get_coords(home_clock_, &area);
+        minute = clock_valid_ ? static_cast<int>(clock_seconds_ / 60) : -1;
+        return true;
+    }
+#endif
+    bool theme_dark() const { return dark_; }
+    page_display::Mode page_display_mode() const { return page_display_; }
+    unsigned header_clock_size() const { return header_clock_size_; }
     void set_theme(bool dark);
     void set_page_display(page_display::Mode mode);
     void set_header_clock_size(unsigned percent);
@@ -48,7 +69,7 @@ public:
     void set_profile_list(const profile_menu_protocol::List& list, bool pages = false);
     void set_profile_item(const profile_menu_protocol::Item& item, bool pages = false);
     void set_profile_handlers(ProfileListRequest list, ProfileSelect select, void* context);
-    void set_page_menu_handlers(ProfileListRequest list, ProfileSelect select);
+    void set_page_menu_handlers(ProfileListRequest list, ProfileSelect select, HomeRequest close);
     void set_home_handler(HomeRequest handler, void* context);
     void set_footer_navigation_handler(FooterRequest handler, void* context);
     void set_footer_navigation(const std::array<footer_navigation_protocol::Button,
@@ -63,6 +84,7 @@ public:
     void set_display_brightness(unsigned percent);
     unsigned display_brightness() const { return display_brightness_; }
     void set_brightness_handler(BrightnessChange handler, void* context);
+    void set_navigation_click_handler(NavigationClick handler, void* context);
 
 private:
     static void next_event(lv_event_t* event);
@@ -84,6 +106,7 @@ private:
     void update_home_clock();
     void next();
     void previous();
+    void trace_navigation_click(const char* kind);
 
     Navigation<3> navigation_;
     ProfileTouch profile_touch_;
@@ -96,12 +119,17 @@ private:
     unsigned applied_brightness_ = 100;
     BrightnessChange brightness_change_ = nullptr;
     void* brightness_context_ = nullptr;
+    NavigationClick navigation_click_ = nullptr;
+    void* navigation_click_context_ = nullptr;
     lv_obj_t* page_label_ = nullptr;
     lv_obj_t* page_number_label_ = nullptr;
     lv_obj_t* page_button_ = nullptr;
     page_display::Mode page_display_ = page_display::Mode::both;
     lv_obj_t* profile_button_ = nullptr;
     lv_obj_t* profile_name_ = nullptr;
+#if DREAMPAD_EXPERIMENTAL_UI_TEXT_DEDUP
+    std::array<char, 65> profile_name_text_{};
+#endif
     lv_obj_t* profile_home_icon_ = nullptr;
     lv_obj_t* profile_menu_ = nullptr;
     lv_obj_t* profile_menu_status_ = nullptr;
@@ -120,6 +148,7 @@ private:
     ProfileSelect profile_select_ = nullptr;
     ProfileListRequest page_list_request_ = nullptr;
     ProfileSelect page_select_ = nullptr;
+    HomeRequest page_menu_close_ = nullptr;
     void* profile_menu_context_ = nullptr;
     lv_obj_t* feedback_ = nullptr;
     lv_obj_t* previous_ = nullptr;
@@ -131,6 +160,9 @@ private:
     std::array<lv_image_dsc_t, footer_navigation_protocol::button_count> footer_descriptors_{};
     std::array<footer_navigation_protocol::Button, footer_navigation_protocol::button_count> footer_state_{};
     lv_obj_t* offline_ = nullptr;
+    lv_obj_t* offline_message_ = nullptr;
+    lv_obj_t* bitmap_image_ = nullptr;
+    lv_image_dsc_t bitmap_descriptor_{};
     lv_obj_t* home_card_ = nullptr;
     lv_obj_t* home_caption_ = nullptr;
     lv_obj_t* home_clock_ = nullptr;
@@ -190,6 +222,8 @@ private:
     VolumeMute volume_mute_ = nullptr;
     void* volume_change_context_ = nullptr;
     bool profile_active_ = false;
+    bool staged_profile_page_ = false;
+    bool bitmap_backed_ = false;
     bool home_ = false;
     bool health_ = false;
     int volume_value_ = -1;
@@ -199,6 +233,7 @@ private:
     bool volume_rendered_ = false;
     bool rendered_mute_ready_ = false;
     bool dark_ = true;
+    bool theme_initialized_ = false;
     unsigned header_clock_size_ = 100;
     bool clock_valid_ = false;
     uint32_t clock_seconds_ = 0;

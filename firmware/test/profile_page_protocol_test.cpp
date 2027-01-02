@@ -267,16 +267,92 @@ constexpr bool cache_rejects_mismatches_and_evicts_least_recently_used()
     b[0] = 2;
     c[0] = 3;
     const uint8_t first[] = {1, 2}, second[] = {3, 4}, third[] = {5, 6};
-    cache.put(a, 10, first);
-    cache.put(b, 20, second);
-    if (cache.find(a, 11) || !cache.find(a, 10) || cache.find(a, 10)[1] != 2) return false;
-    cache.put(c, 30, third);
-    return !cache.find(b, 20) && cache.find(a, 10) && cache.find(c, 30) &&
-        cache.find(c, 30)[0] == 5;
+    if (!cache.put(a, 10, first, sizeof(first)) || !cache.put(b, 20, second, sizeof(second))) return false;
+    if (cache.find(a, 11, 2) || cache.find(a, 10, 1) || !cache.find(a, 10, 2) ||
+        cache.find(a, 10, 2)[1] != 2) return false;
+    if (!cache.put(c, 30, third, sizeof(third))) return false;
+    if (cache.find(b, 20, 2) || !cache.find(a, 10, 2) || !cache.find(c, 30, 2) ||
+        cache.find(c, 30, 2)[0] != 5) return false;
+    return cache.put(b, 20, second, sizeof(second)) && !cache.find(a, 10, 2) &&
+        cache.find(b, 20, 2)[1] == 4 && cache.find(c, 30, 2)[0] == 5;
+}
+
+constexpr bool cache_reuses_blocks_for_mixed_icon_sizes()
+{
+    std::array<uint8_t, 16> storage{};
+    IconCache cache;
+    cache.initialize(storage.data(), 4, 4);
+    IconCache::Digest a{}, b{}, c{}, d{};
+    a[0] = 1; b[0] = 2; c[0] = 3; d[0] = 4;
+    const uint8_t small_a[] = {1, 2, 3, 4}, small_b[] = {5, 6, 7, 8};
+    const uint8_t large[] = {9, 10, 11, 12, 13, 14, 15}, replacement[] = {16, 17, 18, 19};
+    if (!cache.put(a, 1, small_a, sizeof(small_a)) || !cache.put(b, 2, small_b, sizeof(small_b)) ||
+        !cache.put(c, 3, large, sizeof(large))) return false;
+    if (!cache.find(a, 1, sizeof(small_a)) || !cache.find(c, 3, sizeof(large)) ||
+        cache.find(c, 3, sizeof(large))[6] != 15) return false;
+    if (!cache.put(d, 4, replacement, sizeof(replacement))) return false;
+    return !cache.find(b, 2, sizeof(small_b)) && cache.find(a, 1, sizeof(small_a)) &&
+        cache.find(c, 3, sizeof(large)) && cache.find(d, 4, sizeof(replacement))[3] == 19 &&
+        !cache.put(a, 1, nullptr, 1) && !cache.put(a, 1, small_a, 0) &&
+        !cache.put(a, 1, small_a, storage.size() + 1);
+}
+
+constexpr bool cache_reclaims_fragmented_lru_blocks()
+{
+    std::array<uint8_t, 16> storage{};
+    IconCache cache;
+    cache.initialize(storage.data(), 4, 4);
+    IconCache::Digest a{}, b{}, c{}, d{}, e{};
+    a[0] = 1; b[0] = 2; c[0] = 3; d[0] = 4; e[0] = 5;
+    const uint8_t small[] = {1, 2, 3, 4}, large[] = {5, 6, 7, 8, 9};
+    if (!cache.put(a, 1, small, sizeof(small)) || !cache.put(b, 2, small, sizeof(small)) ||
+        !cache.put(c, 3, small, sizeof(small)) || !cache.put(d, 4, small, sizeof(small))) return false;
+    if (!cache.find(b, 2, sizeof(small)) || !cache.find(d, 4, sizeof(small))) return false;
+    if (!cache.put(e, 5, large, sizeof(large))) return false;
+    return !cache.find(a, 1, sizeof(small)) && !cache.find(c, 3, sizeof(small)) &&
+        !cache.find(b, 2, sizeof(small)) && cache.find(d, 4, sizeof(small)) &&
+        cache.find(e, 5, sizeof(large))[4] == 9;
+}
+
+constexpr bool cache_handles_disabled_pool_and_distinct_sizes()
+{
+    std::array<uint8_t, 12> storage{};
+    const uint8_t small[] = {1, 2, 3, 4};
+    const uint8_t large[] = {5, 6, 7, 8, 9};
+    IconCache::Digest digest{};
+    IconCache cache;
+    if (cache.put(digest, 1, small, sizeof(small)) || cache.find(digest, 1, sizeof(small))) return false;
+    cache.initialize(storage.data(), 3, 4);
+    if (!cache.put(digest, 1, small, sizeof(small)) || !cache.put(digest, 1, large, sizeof(large)) ||
+        !cache.put(digest, 1, small, sizeof(small))) return false;
+    return cache.find(digest, 1, sizeof(small))[3] == 4 &&
+        cache.find(digest, 1, sizeof(large))[4] == 9;
+}
+
+constexpr bool cache_fits_real_grid_and_home_sizes()
+{
+    constexpr std::size_t grid_bytes =
+        ProfilePageProtocol::grid_icon_width * ProfilePageProtocol::grid_icon_height * 2;
+    std::array<uint8_t, grid_bytes * 3> storage{};
+    std::array<uint8_t, grid_bytes> grid{};
+    std::array<uint8_t, ProfilePageProtocol::icon_bytes> home{};
+    grid.back() = 0x37;
+    home.back() = 0x73;
+    IconCache::Digest a{}, b{};
+    b[0] = 1;
+    IconCache cache;
+    cache.initialize(storage.data(), 3, grid_bytes);
+    return cache.put(a, 1, grid.data(), grid.size()) && cache.put(b, 2, home.data(), home.size()) &&
+        cache.find(a, 1, grid.size())[grid.size() - 1] == 0x37 &&
+        cache.find(b, 2, home.size())[home.size() - 1] == 0x73;
 }
 
 static_assert(bulk_and_reference_frames_are_bounded());
 static_assert(cache_rejects_mismatches_and_evicts_least_recently_used());
+static_assert(cache_reuses_blocks_for_mixed_icon_sizes());
+static_assert(cache_reclaims_fragmented_lru_blocks());
+static_assert(cache_handles_disabled_pool_and_distinct_sizes());
+static_assert(cache_fits_real_grid_and_home_sizes());
 
 constexpr bool cached_icon_copy_stays_within_slot(bool home)
 {

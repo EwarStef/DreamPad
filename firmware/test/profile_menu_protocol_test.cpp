@@ -60,3 +60,8 @@ constexpr bool profile_menu_frames_are_checked()
                                        nonce, item);
 }
 static_assert(profile_menu_frames_are_checked());
+
+static_assert(!profile_menu_protocol::complete(0, 0));
+static_assert(!profile_menu_protocol::complete(0b101, 3));
+static_assert(profile_menu_protocol::complete(0b111, 3));
+static_assert(profile_menu_protocol::complete(0xff, 8));

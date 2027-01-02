@@ -9,6 +9,11 @@
 namespace profile_menu_protocol {
 inline constexpr std::size_t page_size = 8;
 
+inline constexpr bool complete(uint32_t received, std::size_t count)
+{
+    return count > 0 && count <= page_size && received == ((1u << count) - 1);
+}
+
 struct Text {
     std::string_view transfer;
     std::array<char, 65> name{};

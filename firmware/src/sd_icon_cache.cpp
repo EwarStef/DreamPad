@@ -9,6 +9,10 @@
 #include "mbedtls/sha256.h"
 #include "sdmmc_cmd.h"
 
+#if DREAMPAD_BOUNCE_STAGE_DIAGNOSTICS
+#include "bounce_stage_timing.hpp"
+#endif
+
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -106,6 +110,9 @@ bool SdIconCache::initialize(esp_panel::board::Board& board)
 
 bool SdIconCache::read(const IconCache::Digest& digest, uint32_t crc, uint8_t* output, std::size_t size)
 {
+#if DREAMPAD_BOUNCE_STAGE_DIAGNOSTICS
+    bounce_stage::Scope phase(bounce_stage::Phase::sd_read);
+#endif
     if (!available_) return false;
     char path[40];
     cache_path(path, digest);
@@ -131,6 +138,9 @@ bool SdIconCache::read(const IconCache::Digest& digest, uint32_t crc, uint8_t* o
 
 void SdIconCache::put(const IconCache::Digest& digest, const uint8_t* pixels, std::size_t size)
 {
+#if DREAMPAD_BOUNCE_STAGE_DIAGNOSTICS
+    bounce_stage::Scope phase(bounce_stage::Phase::sd_write);
+#endif
     if (!available_) return;
     if (entries_ >= max_entries) {
         if (!limit_reported_) {

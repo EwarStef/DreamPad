@@ -22,11 +22,9 @@ public:
     static constexpr std::size_t max_blob_bytes = 1024;
 
     enum class Type { ignored, invalid, begin, tile, reference, blob, commit };
-    enum class IconMode { render, verify_only };
 
-    constexpr explicit ProfilePageProtocol(uint8_t* icons = nullptr, std::size_t capacity = 0,
-                                           IconMode icon_mode = IconMode::render)
-        : icons_(icons), icon_capacity_(capacity), icon_mode_(icon_mode) {}
+    constexpr explicit ProfilePageProtocol(uint8_t* icons = nullptr, std::size_t capacity = 0)
+        : icons_(icons), icon_capacity_(capacity) {}
 
     struct Result {
         Type type = Type::ignored;
@@ -116,8 +114,7 @@ public:
         if (fields[1] == "ICON_TILE") {
             uint32_t color = 0, expected_crc = 0;
             const auto hex = fields[7];
-            if (occupied_[slot] ||
-                (icon_mode_ == IconMode::render && (!icons_ || icon_capacity_ < icon_buffer_bytes)) ||
+            if (occupied_[slot] || !icons_ || icon_capacity_ < icon_buffer_bytes ||
                 !parse_color(fields[5], color) || !parse_hex(fields[6], 8, expected_crc) || hex.size() != 64) {
                 active_ = false;
                 return {Type::invalid, page_index_, transfer()};
@@ -156,7 +153,7 @@ public:
         }
         if (fields[1] == "ICON_BLOB") {
             std::size_t offset = 0, length = 0;
-            if (icon_mode_ == IconMode::verify_only || !has_icon_[slot] || !parse_decimal(fields[5], offset) ||
+            if (!has_icon_[slot] || !parse_decimal(fields[5], offset) ||
                 !parse_decimal(fields[6], length) || offset != icon_received_[slot] ||
                 length == 0 || length > max_blob_bytes || length > current_icon_bytes() - offset) {
                 active_ = false;
@@ -169,8 +166,7 @@ public:
         if (fields[1] == "ICON_DATA") {
             std::size_t offset = 0;
             const auto hex = fields[6];
-            if (icon_mode_ == IconMode::verify_only || !has_icon_[slot] ||
-                !parse_decimal(fields[5], offset) || offset != icon_received_[slot] ||
+            if (!has_icon_[slot] || !parse_decimal(fields[5], offset) || offset != icon_received_[slot] ||
                 hex.empty() || hex.size() % 2 != 0 || hex.size() > 128 ||
                 hex.size() / 2 > current_icon_bytes() - offset) {
                 active_ = false;
@@ -218,12 +214,20 @@ public:
     constexpr bool reading_blob() const { return active_ && blob_remaining_ != 0; }
     constexpr const char* title() const { return title_.data(); }
     constexpr bool active() const { return active_; }
+    constexpr std::string_view transfer_id() const { return transfer(); }
     constexpr void abort() { active_ = false; blob_remaining_ = 0; }
     constexpr bool set_cached_transfer(std::string_view transfer)
     {
         if (active_ || !valid_token(transfer)) return false;
         transfer_id_.fill('\0');
         for (std::size_t i = 0; i < transfer.size(); ++i) transfer_id_[i] = transfer[i];
+        return true;
+    }
+    constexpr bool set_cached_position(std::size_t index, std::size_t count)
+    {
+        if (active_ || count == 0 || count > 10000 || index >= count) return false;
+        page_index_ = index;
+        page_count_ = count;
         return true;
     }
     constexpr std::size_t page_index() const { return page_index_; }
@@ -233,16 +237,13 @@ public:
     constexpr std::size_t icon_width() const { return home_ ? home_icon_width : grid_icon_width; }
     constexpr std::size_t icon_height() const { return home_ ? home_icon_height : grid_icon_height; }
     constexpr std::size_t current_icon_bytes() const { return icon_width() * icon_height() * 2; }
-    constexpr const uint8_t* icon_buffer() const { return icons_; }
-    constexpr std::size_t icon_buffer_capacity() const { return icon_capacity_; }
-    constexpr bool renderable() const { return icon_mode_ == IconMode::render; }
     constexpr const char* label(std::size_t slot) const { return slot < page_slots ? labels_[slot].data() : ""; }
     constexpr uint32_t color(std::size_t slot) const { return slot < page_slots ? colors_[slot] : 0x2b3c5a; }
     constexpr bool occupied(std::size_t slot) const { return slot < page_slots && occupied_[slot]; }
     constexpr bool has_icon(std::size_t slot) const { return slot < page_slots && has_icon_[slot]; }
     constexpr bool has_clock(std::size_t slot) const { return slot < page_slots && has_clock_[slot]; }
     constexpr const uint8_t* icon(std::size_t slot) const {
-        return has_icon(slot) && icons_ && renderable() ? icons_ + slot * icon_bytes : nullptr;
+        return has_icon(slot) ? icons_ + slot * icon_bytes : nullptr;
     }
     constexpr bool has_digest(std::size_t slot) const { return slot < page_slots && icon_has_digest_[slot]; }
     constexpr const IconCache::Digest& digest(std::size_t slot) const { return icon_digest_[slot]; }
@@ -260,8 +261,7 @@ public:
     }
     constexpr void use_cached_icon(std::size_t slot, const uint8_t* data)
     {
-        if (icon_mode_ == IconMode::render)
-            std::copy_n(data, current_icon_bytes(), icons_ + slot * icon_bytes);
+        std::copy_n(data, current_icon_bytes(), icons_ + slot * icon_bytes);
         icon_received_[slot] = current_icon_bytes();
         icon_crc_[slot] = icon_expected_crc_[slot] ^ 0xffffffff;
         icon_verified_[slot] = true;
@@ -384,7 +384,6 @@ private:
     std::array<bool, page_slots> icon_verified_{};
     uint8_t* icons_ = nullptr;
     std::size_t icon_capacity_ = 0;
-    IconMode icon_mode_ = IconMode::render;
     std::size_t page_index_ = 0;
     std::size_t page_count_ = 0;
     std::size_t sequence_ = 0;

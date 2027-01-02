@@ -1,6 +1,10 @@
+#if DREAMPAD_BUFFERED_TOUCH
+#include "buffered_touch.hpp"
+#endif
 #include "demo_ui.hpp"
 #include "display_brightness.hpp"
 
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "health_format.hpp"
 #include "header_clock.hpp"
@@ -11,6 +15,10 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+
+#ifndef DREAMPAD_EXPERIMENTAL_UI_TEXT_DEDUP
+#define DREAMPAD_EXPERIMENTAL_UI_TEXT_DEDUP 0
+#endif
 
 extern "C" const uint8_t dreampad_logo_start[];
 extern "C" const uint8_t home_volume_icons_start[];
@@ -53,6 +61,9 @@ void set_visible(lv_obj_t* object, bool visible)
 
 void set_health_value(lv_obj_t* label, const char* text)
 {
+#if DREAMPAD_IDLE_REDRAW
+    if (std::strcmp(lv_label_get_text(label), text) == 0) return;
+#endif
     const lv_font_t* font = &lv_font_montserrat_24;
     const auto letter_space = lv_obj_get_style_text_letter_space(label, LV_PART_MAIN);
     for (const char* line = text; *line;) {
@@ -64,9 +75,19 @@ void set_health_value(lv_obj_t* label, const char* text)
         line += length;
         if (*line == '\n') ++line;
     }
-    lv_obj_set_style_text_font(label, font, 0);
+#if DREAMPAD_IDLE_REDRAW
+    if (lv_obj_get_style_text_font(label, LV_PART_MAIN) != font)
+#endif
+        lv_obj_set_style_text_font(label, font, 0);
     lv_label_set_text(label, text);
 }
+
+#if DREAMPAD_IDLE_REDRAW
+void set_health_text(lv_obj_t* label, const char* text)
+{
+    if (std::strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+}
+#endif
 
 bool is_home_profile(std::string_view name)
 {
@@ -461,6 +482,26 @@ void DemoUI::create(lv_obj_t* screen)
     lv_obj_set_style_text_font(footer, &lv_font_montserrat_24, 0);
     lv_obj_align(footer, LV_ALIGN_LEFT_MID, 65, 0);
 
+#if DREAMPAD_EXPERIMENTAL_NAV_NO_SHADOWS
+    for (auto* button : {previous_, next_, home_button_}) {
+        lv_obj_set_style_shadow_width(button, 0, LV_PART_MAIN);
+    }
+    for (auto* button : footer_buttons_) {
+        lv_obj_set_style_shadow_width(button, 0, LV_PART_MAIN);
+    }
+#endif
+
+    bitmap_descriptor_.header.magic = LV_IMAGE_HEADER_MAGIC;
+    bitmap_descriptor_.header.cf = LV_COLOR_FORMAT_RGB565;
+    bitmap_descriptor_.header.w = 1024;
+    bitmap_descriptor_.header.h = 600;
+    bitmap_descriptor_.header.stride = 1024 * 2;
+    bitmap_descriptor_.data_size = 1024 * 600 * 2;
+    bitmap_image_ = checked(lv_image_create(screen));
+    lv_obj_remove_flag(bitmap_image_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(bitmap_image_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_pos(bitmap_image_, 0, 0);
+
     offline_ = checked(lv_obj_create(screen));
     lv_obj_remove_flag(offline_, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(offline_, 1024, 600);
@@ -473,11 +514,18 @@ void DemoUI::create(lv_obj_t* screen)
     auto* logo = checked(lv_image_create(offline_));
     lv_image_set_src(logo, &logo_descriptor_);
     lv_obj_align(logo, LV_ALIGN_CENTER, 0, -30);
-    auto* slogan = checked(lv_label_create(offline_));
-    lv_label_set_text(slogan, "Your workspace, at a touch");
-    lv_obj_set_style_text_font(slogan, &lv_font_montserrat_24, 0);
-    lv_obj_set_style_text_color(slogan, lv_color_hex(0xb6a4ff), 0);
-    lv_obj_align(slogan, LV_ALIGN_CENTER, 0, 160);
+    offline_message_ = checked(lv_label_create(offline_));
+    lv_label_set_text(offline_message_, "Your workspace, at a touch");
+    lv_obj_set_style_text_font(offline_message_, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(offline_message_, lv_color_hex(0xb6a4ff), 0);
+    lv_obj_align(offline_message_, LV_ALIGN_CENTER, 0, 160);
+#if DREAMPAD_EXPERIMENTAL_LOCAL_CACHE
+    auto* version = checked(lv_label_create(offline_));
+    lv_label_set_text_fmt(version, "v %s", esp_app_get_description()->version);
+    lv_obj_set_style_text_font(version, &lv_font_montserrat_22, 0);
+    lv_obj_set_style_text_color(version, lv_color_hex(0xb6a4ff), 0);
+    lv_obj_align(version, LV_ALIGN_BOTTOM_RIGHT, -20, -18);
+#endif
     profile_menu_ = checked(lv_obj_create(screen));
     lv_obj_set_size(profile_menu_, 760, 490);
     lv_obj_center(profile_menu_);
@@ -537,6 +585,35 @@ void DemoUI::create(lv_obj_t* screen)
     lv_obj_remove_flag(brightness_overlay_, LV_OBJ_FLAG_SCROLLABLE);
 }
 
+void DemoUI::set_boot_message(const char* message)
+{
+#if DREAMPAD_BUFFERED_TOUCH
+    if (lv_obj_has_flag(offline_, LV_OBJ_FLAG_HIDDEN)) buffered_touch::changing_view();
+#endif
+    lv_label_set_text(offline_message_, message);
+    lv_obj_align(offline_message_, LV_ALIGN_CENTER, 0, 160);
+    lv_obj_remove_flag(offline_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void DemoUI::set_bitmap_capture(bool active)
+{
+    lv_obj_set_style_bg_opa(brightness_overlay_,
+                            active ? LV_OPA_TRANSP : display_brightness::opacity(display_brightness_), 0);
+}
+
+void DemoUI::show_bitmap(const uint8_t* pixels)
+{
+    lv_image_cache_drop(&bitmap_descriptor_);
+    bitmap_descriptor_.data = pixels;
+    lv_image_set_src(bitmap_image_, &bitmap_descriptor_);
+    lv_obj_remove_flag(bitmap_image_, LV_OBJ_FLAG_HIDDEN);
+}
+
+void DemoUI::hide_bitmap()
+{
+    lv_obj_add_flag(bitmap_image_, LV_OBJ_FLAG_HIDDEN);
+}
+
 void DemoUI::set_display_brightness(unsigned percent)
 {
     display_brightness_ = std::clamp(percent, display_brightness::minimum, display_brightness::maximum);
@@ -555,6 +632,17 @@ void DemoUI::set_brightness_handler(BrightnessChange handler, void* context)
 {
     brightness_change_ = handler;
     brightness_context_ = context;
+}
+
+void DemoUI::set_navigation_click_handler(NavigationClick handler, void* context)
+{
+    navigation_click_ = handler;
+    navigation_click_context_ = context;
+}
+
+void DemoUI::trace_navigation_click(const char* kind)
+{
+    if (navigation_click_) navigation_click_(navigation_click_context_, kind);
 }
 
 void DemoUI::brightness_event(lv_event_t* event)
@@ -741,10 +829,11 @@ void DemoUI::set_profile_handlers(ProfileListRequest list, ProfileSelect select,
     profile_menu_context_ = context;
 }
 
-void DemoUI::set_page_menu_handlers(ProfileListRequest list, ProfileSelect select)
+void DemoUI::set_page_menu_handlers(ProfileListRequest list, ProfileSelect select, HomeRequest close)
 {
     page_list_request_ = list;
     page_select_ = select;
+    page_menu_close_ = close;
 }
 
 void DemoUI::set_home_handler(HomeRequest handler, void* context)
@@ -767,10 +856,18 @@ void DemoUI::set_footer_navigation(
     footer_revision_.fill('\0');
     if (profile_menu_protocol::token(revision))
         std::copy(revision.begin(), revision.end(), footer_revision_.begin());
+#if DREAMPAD_EXPERIMENTAL_UI_TEXT_DEDUP
+    std::array<bool, footer_navigation_protocol::button_count> label_changed{};
+    for (std::size_t slot = 0; slot < buttons.size(); ++slot)
+        label_changed[slot] = std::strcmp(footer_state_[slot].label.data(), buttons[slot].label.data()) != 0;
+#endif
     footer_state_ = buttons;
     for (std::size_t slot = 0; slot < footer_state_.size(); ++slot) {
         const auto& button = footer_state_[slot];
-        lv_label_set_text(footer_labels_[slot], button.label.data());
+#if DREAMPAD_EXPERIMENTAL_UI_TEXT_DEDUP
+        if (label_changed[slot])
+#endif
+            lv_label_set_text(footer_labels_[slot], button.label.data());
         if (button.has_icon) {
             auto& descriptor = footer_descriptors_[slot];
             descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -798,7 +895,14 @@ void DemoUI::set_footer_navigation(
 void DemoUI::set_profile_meta(const profile_menu_protocol::Text& meta)
 {
     if (!profile_active_ || meta.transfer != std::string_view(profile_transfer_id_.data())) return;
+#if DREAMPAD_EXPERIMENTAL_UI_TEXT_DEDUP
+    if (std::strcmp(profile_name_text_.data(), meta.name.data()) != 0) {
+        profile_name_text_ = meta.name;
+        lv_label_set_text(profile_name_, meta.name.data());
+    }
+#else
     lv_label_set_text(profile_name_, meta.name.data());
+#endif
     set_visible(profile_home_icon_, is_home_profile(meta.name.data()));
     profile_manual_ = meta.enabled != 0;
     lv_obj_remove_state(home_button_, LV_STATE_DISABLED);
@@ -814,7 +918,13 @@ void DemoUI::set_profile_meta(const profile_menu_protocol::Text& meta)
 
 void DemoUI::request_profile_list(std::size_t offset)
 {
+#if DREAMPAD_BUFFERED_TOUCH
+    buffered_touch::changing_view();
+#endif
     profile_menu_count_ = 0;
+#if DREAMPAD_MENU_BATCH
+    profile_menu_offset_ = offset;
+#endif
     profile_menu_received_ = 0;
     for (auto* button : profile_menu_items_) lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_state(profile_menu_prev_, LV_STATE_DISABLED);
@@ -831,6 +941,9 @@ void DemoUI::set_profile_list(const profile_menu_protocol::List& list, bool page
     if (!profile_active_ || menu_pages_ != pages || (!menu_pages_ && !profile_manual_) ||
         lv_obj_has_flag(profile_menu_, LV_OBJ_FLAG_HIDDEN) ||
         list.transfer != std::string_view(profile_transfer_id_.data())) return;
+#if DREAMPAD_MENU_BATCH
+    if (list.offset != profile_menu_offset_ || profile_menu_count_ != 0) return;
+#endif
     profile_menu_offset_ = list.offset;
     profile_menu_count_ = list.count;
     profile_menu_total_ = list.total;
@@ -838,12 +951,14 @@ void DemoUI::set_profile_list(const profile_menu_protocol::List& list, bool page
     profile_menu_received_ = 0;
     std::snprintf(profile_menu_revision_.data(), profile_menu_revision_.size(), "%.*s",
                   static_cast<int>(list.revision.size()), list.revision.data());
+#if !DREAMPAD_MENU_BATCH
     for (auto* button : profile_menu_items_) lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
     lv_label_set_text(profile_menu_status_, menu_pages_ ? "Select page" : "Select profile");
     if (list.offset) lv_obj_remove_state(profile_menu_prev_, LV_STATE_DISABLED);
     else lv_obj_add_state(profile_menu_prev_, LV_STATE_DISABLED);
     if (list.offset + list.count < list.total) lv_obj_remove_state(profile_menu_next_, LV_STATE_DISABLED);
     else lv_obj_add_state(profile_menu_next_, LV_STATE_DISABLED);
+#endif
 }
 
 void DemoUI::set_profile_item(const profile_menu_protocol::Item& item, bool pages)
@@ -854,9 +969,22 @@ void DemoUI::set_profile_item(const profile_menu_protocol::Item& item, bool page
         item.revision != std::string_view(profile_menu_revision_.data()) ||
         item.index < profile_menu_offset_ || item.index - profile_menu_offset_ >= profile_menu_count_) return;
     const auto index = item.index - profile_menu_offset_;
+#if DREAMPAD_MENU_BATCH
+    if (profile_menu_received_ & (1u << index)) return;
+#endif
     lv_label_set_text(profile_menu_labels_[index], item.name.data());
-    lv_obj_remove_flag(profile_menu_items_[index], LV_OBJ_FLAG_HIDDEN);
     profile_menu_received_ |= 1u << index;
+#if DREAMPAD_MENU_BATCH
+    if (!profile_menu_protocol::complete(profile_menu_received_, profile_menu_count_)) return;
+    for (std::size_t i = 0; i < profile_menu_count_; ++i)
+        lv_obj_remove_flag(profile_menu_items_[i], LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(profile_menu_status_, menu_pages_ ? "Select page" : "Select profile");
+    if (profile_menu_offset_) lv_obj_remove_state(profile_menu_prev_, LV_STATE_DISABLED);
+    if (profile_menu_count_ < profile_menu_total_ - profile_menu_offset_)
+        lv_obj_remove_state(profile_menu_next_, LV_STATE_DISABLED);
+#else
+    lv_obj_remove_flag(profile_menu_items_[index], LV_OBJ_FLAG_HIDDEN);
+#endif
 }
 
 void DemoUI::profile_menu_event(lv_event_t* event)
@@ -882,13 +1010,22 @@ void DemoUI::page_menu_event(lv_event_t* event)
 void DemoUI::profile_item_event(lv_event_t* event)
 {
     auto& self = ui(event);
+#if DREAMPAD_MENU_BATCH
+    if (!profile_menu_protocol::complete(self.profile_menu_received_, self.profile_menu_count_)) return;
+#endif
     auto* target = lv_event_get_current_target_obj(event);
     for (std::size_t i = 0; i < self.profile_menu_items_.size(); ++i) {
         if (self.profile_menu_items_[i] != target || !(self.profile_menu_received_ & (1u << i))) continue;
         const auto select = self.menu_pages_ ? self.page_select_ : self.profile_select_;
+        self.trace_navigation_click(self.menu_pages_ ? "page-select" : "profile-select");
         const bool sent = select && select(self.profile_menu_context_,
             self.profile_transfer_id_.data(), self.profile_menu_revision_.data(), self.profile_menu_offset_ + i);
-        if (sent) lv_obj_add_flag(self.profile_menu_, LV_OBJ_FLAG_HIDDEN);
+        if (sent) {
+#if DREAMPAD_BUFFERED_TOUCH
+            buffered_touch::changing_view();
+#endif
+            lv_obj_add_flag(self.profile_menu_, LV_OBJ_FLAG_HIDDEN);
+        }
         else lv_label_set_text(self.profile_menu_status_, self.menu_pages_ ? "Cannot select page" : "Cannot select profile");
         return;
     }
@@ -909,13 +1046,21 @@ void DemoUI::profile_menu_next(lv_event_t* event)
 }
 void DemoUI::profile_menu_close(lv_event_t* event)
 {
-    lv_obj_add_flag(ui(event).profile_menu_, LV_OBJ_FLAG_HIDDEN);
+#if DREAMPAD_BUFFERED_TOUCH
+    buffered_touch::changing_view();
+#endif
+    auto& self = ui(event);
+    if (self.menu_pages_ && self.page_menu_close_ &&
+        !self.page_menu_close_(self.profile_menu_context_, self.profile_transfer_id_.data()))
+        ESP_LOGW(kTag, "Cannot report page menu close");
+    lv_obj_add_flag(self.profile_menu_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void DemoUI::home_event(lv_event_t* event)
 {
     auto& self = ui(event);
     if (!self.profile_active_) return;
+    self.trace_navigation_click("home");
     const bool sent = self.home_request_ &&
         self.home_request_(self.home_request_context_, self.profile_transfer_id_.data());
     if (!sent) {
@@ -952,6 +1097,7 @@ void DemoUI::footer_event(lv_event_t* event)
     footer_press_guard::Press press{};
     if (!self.footer_press_.release(self.profile_transfer_id_.data(), self.footer_revision_.data(), slot, press))
         return;
+    self.trace_navigation_click(slot == 0 ? "footer0" : "footer1");
     const bool sent = self.footer_request_ &&
         self.footer_request_(self.footer_request_context_, press.page.data(), press.footer.data(), slot);
     if (!sent) {
@@ -960,14 +1106,19 @@ void DemoUI::footer_event(lv_event_t* event)
     }
 }
 
-void DemoUI::set_profile_page(const ProfilePageProtocol& page, std::string_view transfer_id)
+void DemoUI::set_profile_page(
+    const ProfilePageProtocol& page, std::string_view transfer_id, bool speculative, bool bitmap_backed)
 {
-    if (!page.renderable()) {
-        ESP_LOGE(kTag, "Cannot render a verification-only page");
-        return;
-    }
+#if DREAMPAD_BUFFERED_TOUCH
+    buffered_touch::changing_view();
+#endif
+    if (!bitmap_backed) hide_bitmap();
+    staged_profile_page_ = speculative;
     footer_press_.cancel();
     const bool same_layout = profile_active_ && home_ == page.home() && health_ == page.health();
+#if DREAMPAD_ICON_GRID_DELTA
+    const bool grid_delta = same_layout && !home_ && !health_ && !bitmap_backed_ && !bitmap_backed && !speculative;
+#endif
     uint32_t dirty_tiles = same_layout ? 0 : UINT32_MAX;
     if (same_layout) {
         for (std::size_t i = 0; i < labels_.size(); ++i) {
@@ -975,13 +1126,18 @@ void DemoUI::set_profile_page(const ProfilePageProtocol& page, std::string_view 
                                               profile_colors_[i], profile_labels_[i].data()};
             const tile_render::State next{page.occupied(i), page.has_icon(i), page.has_clock(i),
                                           page.color(i), page.label(i)};
-            if (tile_render::changed(previous, next)) dirty_tiles |= uint32_t{1} << i;
+            bool dirty = tile_render::changed(previous, next);
+#if DREAMPAD_ICON_GRID_DELTA
+            if (grid_delta) dirty = tile_render::grid_style_changed(previous, next);
+#endif
+            if (dirty) dirty_tiles |= uint32_t{1} << i;
         }
     }
     if (device_health_enabled_) {
         set_device_health_options({std::string_view(profile_transfer_id_.data()), 0});
     }
-    const bool comparable_icons = profile_active_ && home_ == page.home();
+    const bool comparable_icons = profile_active_ && !bitmap_backed_ && !bitmap_backed && home_ == page.home();
+    bitmap_backed_ = bitmap_backed;
     volume_mute_ready_ = false;
     set_volume(-1, false, false);
     profile_active_ = true;
@@ -991,6 +1147,9 @@ void DemoUI::set_profile_page(const ProfilePageProtocol& page, std::string_view 
     lv_obj_add_state(home_button_, LV_STATE_DISABLED);
     lv_obj_add_state(page_button_, LV_STATE_DISABLED);
     lv_obj_add_flag(profile_menu_, LV_OBJ_FLAG_HIDDEN);
+#if DREAMPAD_EXPERIMENTAL_UI_TEXT_DEDUP
+    std::copy_n("...", 4, profile_name_text_.begin());
+#endif
     lv_label_set_text(profile_name_, "...");
     home_ = page.home();
     health_ = page.health();
@@ -1019,7 +1178,12 @@ void DemoUI::set_profile_page(const ProfilePageProtocol& page, std::string_view 
         profile_occupied_[i] = page.occupied(i);
         profile_has_icon_[i] = page.has_icon(i);
         profile_has_clock_[i] = page.has_clock(i);
-        if (profile_has_icon_[i] && !same_icon) {
+        if (profile_has_icon_[i] && !same_icon && !bitmap_backed) {
+#if DREAMPAD_ICON_GRID_DELTA
+            const bool pixels_only = grid_delta && !lv_obj_has_flag(images_[i], LV_OBJ_FLAG_HIDDEN) &&
+                image_descriptors_[i].header.w == page.icon_width() &&
+                image_descriptors_[i].header.h == page.icon_height();
+#endif
             lv_image_cache_drop(&image_descriptors_[i]);
             image_descriptors_[i].header.w = page.icon_width();
             image_descriptors_[i].header.h = page.icon_height();
@@ -1027,6 +1191,12 @@ void DemoUI::set_profile_page(const ProfilePageProtocol& page, std::string_view 
             image_descriptors_[i].data_size = page.current_icon_bytes();
             std::memcpy(icons_ + i * ProfilePageProtocol::icon_bytes, page.icon(i),
                         page.current_icon_bytes());
+#if DREAMPAD_ICON_GRID_DELTA
+            if (pixels_only) {
+                lv_obj_invalidate(images_[i]);
+                continue;
+            }
+#endif
             lv_image_set_src(images_[i], &image_descriptors_[i]);
             lv_obj_center(images_[i]);
         }
@@ -1037,8 +1207,32 @@ void DemoUI::set_profile_page(const ProfilePageProtocol& page, std::string_view 
     lv_obj_add_flag(offline_, LV_OBJ_FLAG_HIDDEN);
 }
 
+void DemoUI::confirm_staged_profile_page(std::string_view transfer_id)
+{
+    if (!staged_profile_page_ || !profile_menu_protocol::token(transfer_id)) return;
+    std::copy(transfer_id.begin(), transfer_id.end(), profile_transfer_id_.begin());
+    staged_profile_page_ = false;
+}
+
+void DemoUI::set_local_navigation_pending(bool pending)
+{
+    if (pending) {
+        lv_label_set_text(feedback_, "Synchronizing page with computer...");
+        lv_obj_align(feedback_, LV_ALIGN_BOTTOM_MID, 0, -89);
+        lv_obj_remove_flag(feedback_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(feedback_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 void DemoUI::set_disconnected()
 {
+#if DREAMPAD_BUFFERED_TOUCH
+    buffered_touch::changing_view();
+#endif
+    staged_profile_page_ = false;
+    bitmap_backed_ = false;
+    hide_bitmap();
     footer_press_.cancel();
     if (device_health_enabled_) {
         set_device_health_options({std::string_view(profile_transfer_id_.data()), 0});
@@ -1057,9 +1251,9 @@ void DemoUI::set_disconnected()
     lv_obj_remove_flag(offline_, LV_OBJ_FLAG_HIDDEN);
 }
 
-void DemoUI::set_clock(bool valid, uint32_t seconds)
+bool DemoUI::set_clock(bool valid, uint32_t seconds)
 {
-    if (clock_valid_ == valid && (!valid || clock_seconds_ / 60 == seconds / 60)) return;
+    if (clock_valid_ == valid && (!valid || clock_seconds_ / 60 == seconds / 60)) return false;
     clock_valid_ = valid;
     clock_seconds_ = seconds;
     update_home_clock();
@@ -1069,6 +1263,7 @@ void DemoUI::set_clock(bool valid, uint32_t seconds)
             if (profile_has_clock_[i]) dirty_tiles |= uint32_t{1} << i;
         render(dirty_tiles);
     }
+    return true;
 }
 
 void DemoUI::update_home_clock()
@@ -1112,10 +1307,29 @@ void DemoUI::set_health(const health_protocol::Sample& sample)
 {
     if (!profile_active_ || !health_ || sample.transfer != std::string_view(profile_transfer_id_.data())) return;
     const bool visibility_changed = health_enabled_ != sample.enabled;
+#if DREAMPAD_IDLE_REDRAW
+    const bool had_rows = (health_enabled_ & 16) && health_disk_count_ > 0;
+#endif
     health_enabled_ = sample.enabled;
     health_disk_count_ = sample.disks;
+#if DREAMPAD_IDLE_REDRAW
+    set_health_text(health_status_, "All computer health metrics are disabled");
+#else
     lv_label_set_text(health_status_, "All computer health metrics are disabled");
+#endif
     if (visibility_changed) render(0);
+#if DREAMPAD_IDLE_REDRAW
+    for (std::size_t i = 0; i < health_disks_.size(); ++i) {
+        using health_format::DiskRow;
+        const auto row = health_format::disk_row(i, sample.enabled & 16, sample.valid & 16, sample.disks, had_rows);
+        if (row == DiskRow::empty || row == DiskRow::unavailable) {
+            set_health_text(health_disks_[0], row == DiskRow::empty ? "No local disks" : "Disks unavailable");
+            set_visible(health_disks_[0], true);
+        } else if (row == DiskRow::hide) {
+            set_visible(health_disks_[i], false);
+        }
+    }
+#else
     for (std::size_t i = 0; i < health_disks_.size(); ++i) {
         lv_obj_add_flag(health_disks_[i], LV_OBJ_FLAG_HIDDEN);
     }
@@ -1124,6 +1338,7 @@ void DemoUI::set_health(const health_protocol::Sample& sample)
         lv_label_set_text(health_disks_[0], (sample.valid & 16) ? "No local disks" : "Disks unavailable");
         lv_obj_remove_flag(health_disks_[0], LV_OBJ_FLAG_HIDDEN);
     }
+#endif
     constexpr uint32_t bits[] = {1, 2, 4, 8};
     for (std::size_t i = 0; i < health_values_.size(); ++i) {
         if (!(sample.enabled & bits[i])) continue;
@@ -1168,7 +1383,11 @@ void DemoUI::set_device_health(const char* cpu, const char* ram, const char* psr
     if (!profile_active_ || !health_ || !device_health_enabled_) return;
     const char* values[] = {cpu, ram, psram, sd};
     for (std::size_t i = 0; i < device_health_values_.size(); ++i)
+#if DREAMPAD_IDLE_REDRAW
+        set_health_text(device_health_values_[i], values[i]);
+#else
         lv_label_set_text(device_health_values_[i], values[i]);
+#endif
 }
 
 void DemoUI::set_health_disk(const health_protocol::Disk& disk)
@@ -1179,10 +1398,19 @@ void DemoUI::set_health_disk(const health_protocol::Disk& disk)
     const auto used_gb = health_format::decimal_gb_hundredths(disk.used);
     const auto total_gb = health_format::decimal_gb_hundredths(disk.total);
     auto* label = health_disks_[disk.index];
+#if DREAMPAD_IDLE_REDRAW
+    char text[sizeof(disk.mount) + 64];
+    std::snprintf(text, sizeof(text), "%s  %u.%02u / %u.%02u GB  %u%%", disk.mount.data(),
+                  static_cast<unsigned>(used_gb / 100), static_cast<unsigned>(used_gb % 100),
+                  static_cast<unsigned>(total_gb / 100), static_cast<unsigned>(total_gb % 100), percent);
+    set_health_text(label, text);
+    set_visible(label, true);
+#else
     lv_label_set_text_fmt(label, "%s  %u.%02u / %u.%02u GB  %u%%", disk.mount.data(),
                           static_cast<unsigned>(used_gb / 100), static_cast<unsigned>(used_gb % 100),
                           static_cast<unsigned>(total_gb / 100), static_cast<unsigned>(total_gb % 100), percent);
     lv_obj_remove_flag(label, LV_OBJ_FLAG_HIDDEN);
+#endif
 }
 
 void DemoUI::set_volume(int value, bool enabled, bool muted)
@@ -1239,7 +1467,9 @@ void DemoUI::set_header_clock_size(unsigned percent)
 
 void DemoUI::set_theme(bool dark)
 {
+    if (theme_initialized_ && dark_ == dark) return;
     dark_ = dark;
+    theme_initialized_ = true;
     const auto text = lv_color_hex(dark ? 0xedf2ff : 0x20294b);
     lv_obj_set_style_bg_color(screen_, lv_color_hex(dark ? 0x0b112b : 0xf2f5ff), 0);
     lv_obj_set_style_text_color(title_, text, 0);
@@ -1319,11 +1549,18 @@ void DemoUI::next()
     if (profile_active_) {
         if (profile_page_index_ + 1 < profile_page_count_) {
             const bool sent = page_request_ && page_request_(page_request_context_, profile_transfer_id_.data(),
-                                                             profile_page_index_ + 1);
-            lv_label_set_text(feedback_, sent ? "Page requested - waiting for computer" : "Cannot request page - check USB");
+                                                             profile_page_index_ + 1, "next");
+            if (sent) lv_obj_add_flag(feedback_, LV_OBJ_FLAG_HIDDEN);
+            else {
+                lv_label_set_text(feedback_, "Cannot request page - check USB");
+                lv_obj_remove_flag(feedback_, LV_OBJ_FLAG_HIDDEN);
+            }
             lv_obj_align(feedback_, LV_ALIGN_BOTTOM_MID, 0, -89);
         }
     } else if (navigation_.next()) {
+#if DREAMPAD_BUFFERED_TOUCH
+        buffered_touch::changing_view();
+#endif
         render();
     }
 }
@@ -1333,17 +1570,35 @@ void DemoUI::previous()
     if (profile_active_) {
         if (profile_page_index_ > 0) {
             const bool sent = page_request_ && page_request_(page_request_context_, profile_transfer_id_.data(),
-                                                             profile_page_index_ - 1);
-            lv_label_set_text(feedback_, sent ? "Page requested - waiting for computer" : "Cannot request page - check USB");
+                                                             profile_page_index_ - 1, "previous");
+            if (sent) lv_obj_add_flag(feedback_, LV_OBJ_FLAG_HIDDEN);
+            else {
+                lv_label_set_text(feedback_, "Cannot request page - check USB");
+                lv_obj_remove_flag(feedback_, LV_OBJ_FLAG_HIDDEN);
+            }
             lv_obj_align(feedback_, LV_ALIGN_BOTTOM_MID, 0, -89);
         }
     } else if (navigation_.previous()) {
+#if DREAMPAD_BUFFERED_TOUCH
+        buffered_touch::changing_view();
+#endif
         render();
     }
 }
 
-void DemoUI::next_event(lv_event_t* event) { ui(event).next(); }
-void DemoUI::previous_event(lv_event_t* event) { ui(event).previous(); }
+void DemoUI::next_event(lv_event_t* event)
+{
+    auto& self = ui(event);
+    self.trace_navigation_click("next");
+    self.next();
+}
+
+void DemoUI::previous_event(lv_event_t* event)
+{
+    auto& self = ui(event);
+    self.trace_navigation_click("previous");
+    self.previous();
+}
 
 void DemoUI::gesture_event(lv_event_t* event)
 {
@@ -1383,6 +1638,7 @@ void DemoUI::tile_event(lv_event_t* event)
             lv_label_set_text(instance.feedback_, sent ? "Long press sent to computer" : "Cannot report long press");
         }
     } else if (instance.profile_active_ && instance.profile_touch_.release(transfer, slot)) {
+        instance.trace_navigation_click("tile");
         const bool sent = instance.button_press_ &&
             instance.button_press_(instance.button_press_context_, instance.profile_transfer_id_.data(), slot);
         lv_label_set_text(instance.feedback_, sent ? "Button sent to computer" : "Cannot report button - check USB");
