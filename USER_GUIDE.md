@@ -261,6 +261,11 @@ associations are not automatically restored. Additional FreeCAD commands
 without verified shortcuts are left unassigned; configure those shortcuts in
 FreeCAD and DreamPad before using them.
 
+Newly installed extension PNGs are stored under the application's
+`_internal\dreampad\assets\<extension>` directory, in an individual installation
+subdirectory. Existing extensions keep their original icon paths until updated
+or reinstalled. Installation requires write access to the application directory.
+
 Action extensions add entries to **Actions** on the right of the profile
 editor. Each entry displays its action symbol; installed actions can provide
 their own packaged PNG. Search the list, drag a built-in or installed action to

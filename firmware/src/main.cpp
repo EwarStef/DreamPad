@@ -11,14 +11,15 @@
 #include "lvgl.h"
 #include "demo_ui.hpp"
 #include "host_clock.hpp"
-#include "header_clock.hpp"
 #include "host_connection.hpp"
+#include "header_clock.hpp"
 #include "home_protocol.hpp"
 #include "navigation_timing.hpp"
 #include "tile_state_protocol.hpp"
 #include "sd_icon_cache.hpp"
 #include "page_cache.hpp"
 #include "cache_pin_protocol.hpp"
+#include "page_frame_marker.hpp"
 #include "footer_revision_mode.hpp"
 #include "display_brightness.hpp"
 #include "brightness_storage.hpp"
@@ -40,6 +41,20 @@
 #include <span>
 #include <string>
 #include <string_view>
+
+#ifndef DREAMPAD_SNAPSHOT_EXPERIMENT
+#define DREAMPAD_SNAPSHOT_EXPERIMENT 0
+#endif
+
+#ifndef DREAMPAD_LOCAL_NAV_EXPERIMENT
+#define DREAMPAD_LOCAL_NAV_EXPERIMENT 0
+#endif
+
+#if DREAMPAD_SNAPSHOT_EXPERIMENT
+#include "local_snapshot_wire.hpp"
+#include "local_snapshot_worker.hpp"
+#include "local_page_navigator.hpp"
+#endif
 
 #ifndef DREAMPAD_DRAW_BUFFER_LINES
 #define DREAMPAD_DRAW_BUFFER_LINES 60
@@ -65,26 +80,24 @@
 #define DREAMPAD_TOUCH_DIAGNOSTICS 0
 #endif
 
-#ifndef DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-#define DREAMPAD_INPUT_LATENCY_DIAGNOSTICS 0
+#ifndef DREAMPAD_FRAME_DIAGNOSTICS
+#define DREAMPAD_FRAME_DIAGNOSTICS 0
 #endif
 
 #ifndef DREAMPAD_EXPERIMENTAL_NAV_PAUSE
 #define DREAMPAD_EXPERIMENTAL_NAV_PAUSE 0
 #endif
 
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-#include "touch_latency_diagnostic.hpp"
-#endif
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-#include "touch_irq_history.hpp"
-#endif
-#if CONFIG_APPTRACE_SV_ENABLE
-#include "SEGGER_SYSVIEW.h"
+#ifndef DREAMPAD_ADAPTIVE_CACHE_EXPERIMENT
+#define DREAMPAD_ADAPTIVE_CACHE_EXPERIMENT 0
 #endif
 
 #if DREAMPAD_TOUCH_DIAGNOSTICS && !DREAMPAD_RENDER_DIAGNOSTICS
 #error Touch diagnostics require render diagnostics
+#endif
+
+#if DREAMPAD_FRAME_DIAGNOSTICS && !DREAMPAD_DOUBLE_BUFFER
+#error Frame diagnostics require double buffering
 #endif
 
 #if DREAMPAD_RENDER_DIAGNOSTICS
@@ -97,201 +110,12 @@ constexpr const char* kTag = "dreampad";
 constexpr int kWidth = 1024;
 constexpr int kHeight = 600;
 constexpr std::size_t kUsbTxBufferBytes = 1024;
-constexpr std::size_t kProbeReplyBytes = 768;
+constexpr std::size_t kProbeReplyBytes = 1024;
 static_assert(kProbeReplyBytes <= kUsbTxBufferBytes);
 static_assert(DREAMPAD_DRAW_BUFFER_LINES > 0 && DREAMPAD_DRAW_BUFFER_LINES <= kHeight);
 constexpr size_t kBufferBytes = kWidth * DREAMPAD_DRAW_BUFFER_LINES * 2;
 
 std::atomic<bool> device_cpu_enabled{false};
-std::atomic<uint32_t> touch_irq_timestamp_us{0};
-TaskHandle_t touch_task_handle = nullptr;
-
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-navigation_timing::Trace navigation_trace;
-std::array<navigation_timing::Trace, 32> navigation_records{};
-std::size_t navigation_record_count = 0;
-uint32_t navigation_record_dropped = 0;
-
-constexpr std::size_t kTouchIrqHistoryCapacity = 128;
-touch_irq_diagnostic::History<kTouchIrqHistoryCapacity> touch_irq_history;
-portMUX_TYPE touch_irq_history_lock = portMUX_INITIALIZER_UNLOCKED;
-
-uint32_t touch_irq_sequence_snapshot()
-{
-    portENTER_CRITICAL(&touch_irq_history_lock);
-    const uint32_t sequence = touch_irq_history.sequence();
-    portEXIT_CRITICAL(&touch_irq_history_lock);
-    return sequence;
-}
-
-struct TouchReadContext {
-    int64_t read_start = -1;
-    int64_t read_end = -1;
-    int64_t previous_unpressed = -1;
-    int64_t handler_start = -1;
-    int64_t previous_handler_end = -1;
-    int64_t notify_wake = -1;
-    int64_t previous_wait_start = -1;
-    int64_t previous_wait_end = -1;
-    int64_t latched_irq = -1;
-    int64_t irq_consumed_at = -1;
-    uint32_t previous_unpressed_irq_seq = 0;
-    uint32_t read_start_irq_seq = 0;
-    uint32_t read_end_irq_seq = 0;
-    uint32_t irq_consumed_seq = 0;
-};
-TouchReadContext touch_read_context;
-int64_t last_unpressed_read = -1;
-uint32_t last_unpressed_irq_seq = 0;
-int64_t touch_handler_start = -1;
-int64_t last_handler_end = -1;
-int64_t last_notify_wake = -1;
-int64_t last_display_wait_start = -1;
-int64_t last_display_wait_end = -1;
-
-void navigation_click(void*, const char* kind)
-{
-    navigation_trace.clicked_at(esp_timer_get_time());
-    navigation_trace.kind = kind;
-}
-#endif
-
-bool on_touch_interrupt(void*)
-{
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    const auto now = static_cast<uint32_t>(esp_timer_get_time());
-    uint32_t expected = 0;
-    touch_irq_timestamp_us.compare_exchange_strong(expected, now, std::memory_order_relaxed);
-    portENTER_CRITICAL_ISR(&touch_irq_history_lock);
-    touch_irq_history.push(now);
-    portEXIT_CRITICAL_ISR(&touch_irq_history_lock);
-#endif
-    if (!touch_task_handle) {
-        return false;
-    }
-    BaseType_t higher_priority_task_woken = pdFALSE;
-    vTaskNotifyGiveFromISR(touch_task_handle, &higher_priority_task_woken);
-    return higher_priority_task_woken == pdTRUE;
-}
-
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-touch_latency_diagnostic::Monitor touch_latency;
-bool touch_report_ready = false;
-struct TouchLatencyRecord {
-    touch_latency_diagnostic::Measurement measurement{};
-    bool refresh_ready = false;
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    TouchReadContext read_context{};
-#endif
-};
-constexpr std::size_t kTouchLatencyRecordCapacity = 32;
-std::array<TouchLatencyRecord, kTouchLatencyRecordCapacity> touch_latency_records{};
-std::size_t touch_latency_record_count = 0;
-uint32_t touch_latency_dropped = 0;
-
-void touch_latency_event(lv_event_t*)
-{
-    touch_latency.press_event(esp_timer_get_time());
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    navigation_trace.lvgl_pressed_at(esp_timer_get_time());
-#endif
-}
-
-void touch_latency_refresh(lv_event_t* event)
-{
-    const auto now = esp_timer_get_time();
-    if (lv_event_get_code(event) == LV_EVENT_REFR_START) {
-        touch_latency.refresh_start(now);
-    } else if (lv_event_get_code(event) == LV_EVENT_REFR_READY && touch_latency.refresh_ready(now)) {
-        touch_report_ready = true;
-    }
-}
-
-void store_touch_latency(bool refresh_ready)
-{
-    if (touch_latency_record_count == touch_latency_records.size()) {
-        ++touch_latency_dropped;
-        return;
-    }
-    auto& record = touch_latency_records[touch_latency_record_count++];
-    record.measurement = touch_latency.measurement();
-    record.refresh_ready = refresh_ready;
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    record.read_context = touch_read_context;
-#endif
-}
-
-void dump_touch_latency()
-{
-    ESP_LOGI(kTag, "TOUCH_LATENCY_BUFFER count=%u dropped=%" PRIu32,
-             static_cast<unsigned>(touch_latency_record_count), touch_latency_dropped);
-    for (std::size_t i = 0; i < touch_latency_record_count; ++i) {
-        const auto& record = touch_latency_records[i];
-        const auto& m = record.measurement;
-        ESP_LOGI(kTag, "TOUCH_LATENCY index=%u status=%s read_us=%" PRId64
-                 " sample_gap_us=%" PRId64 " max_sample_gap_us=%" PRId64
-                 " max_handler_us=%" PRId64 " detected_us=%" PRId64 " event_us=%" PRId64
-                 " refresh_us=%" PRId64 " flush_us=%" PRId64 " ready_us=%" PRId64
-                 " first_flush_us=%" PRId64 " flush_total_us=%" PRId64
-                 " wait_start_us=%" PRId64 " wait_first_us=%" PRId64 " wait_second_us=%" PRId64
-                 " flush_count=%" PRIu32 " flush_pixels=%" PRIu64,
-                 static_cast<unsigned>(i), record.refresh_ready ? "refresh_ready" : "no_refresh",
-                 m.read_duration, m.sample_gap, m.max_sample_gap, m.max_handler,
-                 m.detected, m.event, m.refresh, m.flush, m.ready, m.first_flush, m.flush_total,
-                 m.wait_start, m.wait_first, m.wait_second, m.flush_count, m.flush_pixels);
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-        const auto& c = record.read_context;
-        ESP_LOGI(kTag, "TOUCH_READ_TRACE index=%u read_start=%" PRId64 " read_end=%" PRId64
-                 " previous_unpressed=%" PRId64 " previous_unpressed_irq_seq=%" PRIu32
-                 " read_start_irq_seq=%" PRIu32 " read_end_irq_seq=%" PRIu32
-                 " handler_start=%" PRId64 " previous_handler_end=%" PRId64
-                 " notify_wake=%" PRId64 " previous_wait_start=%" PRId64 " previous_wait_end=%" PRId64
-                 " latched_irq=%" PRId64 " irq_consumed_at=%" PRId64 " irq_consumed_seq=%" PRIu32,
-                 static_cast<unsigned>(i), c.read_start, c.read_end, c.previous_unpressed,
-                 c.previous_unpressed_irq_seq, c.read_start_irq_seq, c.read_end_irq_seq,
-                 c.handler_start, c.previous_handler_end, c.notify_wake,
-                 c.previous_wait_start, c.previous_wait_end, c.latched_irq, c.irq_consumed_at,
-                 c.irq_consumed_seq);
-#endif
-    }
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    static touch_irq_diagnostic::History<kTouchIrqHistoryCapacity> irq_snapshot;
-    portENTER_CRITICAL(&touch_irq_history_lock);
-    irq_snapshot = touch_irq_history;
-    portEXIT_CRITICAL(&touch_irq_history_lock);
-    ESP_LOGI(kTag, "TOUCH_IRQ_BUFFER count=%u overwritten=%" PRIu32 " clock=us32",
-             static_cast<unsigned>(irq_snapshot.count()), irq_snapshot.overwritten());
-    for (std::size_t i = 0; i < irq_snapshot.count(); ++i) {
-        const auto event = irq_snapshot.at(i);
-        ESP_LOGI(kTag, "TOUCH_IRQ sequence=%" PRIu32 " time_us32=%" PRIu32,
-                 event.sequence, event.time_us32);
-    }
-    ESP_LOGI(kTag, "NAV_TIMING_BUFFER count=%u dropped=%" PRIu32,
-             static_cast<unsigned>(navigation_record_count), navigation_record_dropped);
-    for (std::size_t i = 0; i < navigation_record_count; ++i) {
-        const auto& t = navigation_records[i];
-        ESP_LOGI(kTag, "NAV_TIMING index=%u kind=%s page=%d request_transfer=%s page_transfer=%s"
-                 " irq=%" PRId64 " press=%" PRId64 " lvgl_pressed=%" PRId64 " release=%" PRId64
-                 " clicked=%" PRId64 " request=%" PRId64 " tx_start=%" PRId64 " sent=%" PRId64
-                 " response=%" PRId64 " cache_lookup_start=%" PRId64 " cache_lookup_end=%" PRId64
-                 " cache=%s first_page_frame=%" PRId64 " commit=%" PRId64 " setup=%" PRId64
-                 " refresh=%" PRId64 " first_flush=%" PRId64 " swap=%" PRId64
-                 " wait_start=%" PRId64 " vsync1=%" PRId64 " vsync2=%" PRId64 " ready=%" PRId64,
-                 static_cast<unsigned>(i), t.kind ? t.kind : "unknown", t.committed_page,
-                 t.request_transfer.data(), t.page_transfer.data(),
-                 t.irq, t.press, t.lvgl_pressed, t.release, t.clicked, t.request, t.tx_start, t.sent,
-                 t.response, t.cache_lookup_start, t.cache_lookup_end,
-                 t.cache_decided ? (t.cache_hit ? "hit" : "miss") : "unknown",
-                 t.first_page_frame, t.commit, t.setup, t.refresh, t.first_flush, t.swap,
-                 t.wait_start, t.vsync1, t.vsync2, t.ready);
-    }
-    ESP_LOGI(kTag, "NAV_TIMING_DUMP_DONE count=%u",
-             static_cast<unsigned>(navigation_record_count));
-#endif
-    ESP_LOGI(kTag, "TOUCH_LATENCY_DUMP_DONE count=%u",
-             static_cast<unsigned>(touch_latency_record_count));
-}
-#endif
 
 #if DREAMPAD_EXPERIMENTAL_NAV_PAUSE
 lv_timer_t* navigation_refresh_timer = nullptr;
@@ -308,6 +132,37 @@ void resume_navigation_refresh()
     if (!navigation_refresh_deadline) return;
     navigation_refresh_deadline = 0;
     lv_timer_resume(navigation_refresh_timer);
+}
+#endif
+
+#if DREAMPAD_TOUCH_DIAGNOSTICS
+navigation_timing::Trace navigation_trace;
+#endif
+
+#if DREAMPAD_FRAME_DIAGNOSTICS
+page_frame_marker::Pending page_frame;
+
+void cancel_page_frame(const char* reason)
+{
+    if (!page_frame.active) return;
+    ESP_LOGW(kTag, "PAGE_FRAME_DIAG status=%s transfer=%s page=%u",
+             reason, page_frame.transfer.data(), page_frame.page);
+    page_frame.clear();
+}
+
+void begin_page_frame(std::string_view transfer, unsigned page)
+{
+    cancel_page_frame("superseded");
+    if (!page_frame.begin(transfer, page, esp_timer_get_time()))
+        ESP_LOGE(kTag, "PAGE_FRAME_DIAG status=invalid_transfer page=%u", page);
+}
+
+void page_frame_refresh_event(lv_event_t* event)
+{
+    if (lv_event_get_code(event) == LV_EVENT_INVALIDATE_AREA)
+        page_frame.invalidate();
+    else if (lv_event_get_code(event) == LV_EVENT_REFR_READY)
+        cancel_page_frame("no_flush");
 }
 #endif
 
@@ -361,6 +216,9 @@ struct RenderMeasurement {
 };
 
 RenderMeasurement render_measurement;
+#if DREAMPAD_SNAPSHOT_DIAGNOSTICS
+uint8_t* snapshot_pixels = nullptr;
+#endif
 
 void measure_refresh(lv_event_t* event)
 {
@@ -403,13 +261,14 @@ void measure_refresh(lv_event_t* event)
                  m.invalidation_overflows);
 #if DREAMPAD_TOUCH_DIAGNOSTICS
         auto& t = navigation_trace;
-        t.ready_at(finished);
         if (t.active && t.commit >= 0 && t.setup >= 0 && t.refresh >= 0 && t.swap >= 0) {
-            if (navigation_record_count < navigation_records.size()) {
-                navigation_records[navigation_record_count++] = t;
-            } else {
-                ++navigation_record_dropped;
-            }
+            ESP_LOGI(kTag, "NAV_TIMING kind=%s page=%d press=%" PRId64 " release=%" PRId64
+                     " request=%" PRId64 " sent=%" PRId64 " response=%" PRId64
+                     " commit=%" PRId64 " setup=%" PRId64 " refresh=%" PRId64
+                     " swap=%" PRId64 " vsync1=%" PRId64 " vsync2=%" PRId64
+                     " ready=%" PRId64,
+                     t.kind, t.committed_page, t.press, t.release, t.request, t.sent, t.response,
+                     t.commit, t.setup, t.refresh, t.swap, t.vsync1, t.vsync2, finished);
             t.active = false;
         }
 #endif
@@ -417,11 +276,38 @@ void measure_refresh(lv_event_t* event)
 }
 #endif
 
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+struct LocalNavigationContext {
+    local_page_navigator::Navigator* navigator = nullptr;
+    std::array<char, 33> source_transfer{};
+    std::size_t requested_index = 0;
+    uint64_t navigation_epoch = 0;
+    uint64_t request_epoch = 0;
+    int64_t next_event_send = 0;
+    bool requested = false;
+    bool local_view = false;
+};
+#endif
+
 struct PageRequestContext {
     const std::array<char, UsbProbe::token_size>* nonce;
     const bool* has_nonce;
     const footer_revision_mode::Negotiation* footer_mode;
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+    LocalNavigationContext* local;
+#endif
 };
+
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+bool local_action_allowed(const PageRequestContext& request)
+{
+    const auto* local = request.local;
+    return !local || local_page_navigator::actions_allowed(
+        local->local_view, local->requested, local->navigator && local->navigator->actions_allowed());
+}
+#else
+bool local_action_allowed(const PageRequestContext&) { return true; }
+#endif
 
 enum class ActiveTransport { none, usb };
 ActiveTransport active_transport = ActiveTransport::none;
@@ -436,9 +322,8 @@ bool send_frame(const char* frame, int length, std::size_t capacity)
     return false;
 }
 
-bool request_profile_page(void* context, const char* transfer_id, std::size_t page_index)
+bool send_remote_page_request(const PageRequestContext& request, const char* transfer_id, std::size_t page_index)
 {
-    const auto& request = *static_cast<PageRequestContext*>(context);
     if (!*request.has_nonce) {
         return false;
     }
@@ -448,8 +333,6 @@ bool request_profile_page(void* context, const char* transfer_id, std::size_t pa
                                      static_cast<unsigned int>(page_index));
 #if DREAMPAD_TOUCH_DIAGNOSTICS
     navigation_trace.begin("page", esp_timer_get_time(), static_cast<int>(page_index));
-    navigation_trace.set_id(navigation_trace.request_transfer, transfer_id);
-    navigation_trace.tx_started_at(esp_timer_get_time());
 #endif
     const bool sent = send_frame(frame, length, sizeof(frame));
 #if DREAMPAD_EXPERIMENTAL_NAV_PAUSE
@@ -465,10 +348,34 @@ bool request_profile_page(void* context, const char* transfer_id, std::size_t pa
     return true;
 }
 
+bool request_profile_page(void* context, const char* transfer_id, std::size_t page_index)
+{
+    const auto& request = *static_cast<PageRequestContext*>(context);
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+    if (request.local && request.local->navigator && request.local->navigator->armed()) {
+        auto& local = *request.local;
+        const auto result = local.navigator->request(page_index);
+        if (result == local_page_navigator::Result::ok) {
+            std::snprintf(local.source_transfer.data(), local.source_transfer.size(), "%s", transfer_id);
+            local.requested_index = page_index;
+            local.request_epoch = local.navigation_epoch;
+            local.requested = true;
+            return true;
+        }
+        if (!local.navigator->pause()) {
+            ESP_LOGE(kTag, "Cannot suspend local navigation");
+            return false;
+        }
+    }
+#endif
+    return send_remote_page_request(request, transfer_id, page_index);
+}
+
 bool request_profile_list(void* context, const char* transfer_id, std::size_t offset)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) return false;
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
     char frame[160];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 PROFILE_LIST_REQUEST %.*s %s %u\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id,
@@ -479,7 +386,7 @@ bool request_profile_list(void* context, const char* transfer_id, std::size_t of
 bool request_page_list(void* context, const char* transfer_id, std::size_t offset)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) return false;
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
     char frame[160];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 PAGE_LIST_REQUEST %.*s %s %u\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id,
@@ -490,14 +397,12 @@ bool request_page_list(void* context, const char* transfer_id, std::size_t offse
 bool request_home(void* context, const char* transfer_id)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) return false;
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
     char frame[128];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 HOME_REQUEST %.*s %s\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id);
 #if DREAMPAD_TOUCH_DIAGNOSTICS
     navigation_trace.begin("home", esp_timer_get_time());
-    navigation_trace.set_id(navigation_trace.request_transfer, transfer_id);
-    navigation_trace.tx_started_at(esp_timer_get_time());
 #endif
     const bool sent = send_frame(frame, length, sizeof(frame));
 #if DREAMPAD_EXPERIMENTAL_NAV_PAUSE
@@ -512,7 +417,7 @@ bool request_home(void* context, const char* transfer_id)
 bool select_profile(void* context, const char* transfer_id, const char* revision, std::size_t index)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) return false;
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
     char frame[192];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 PROFILE_SELECT %.*s %s %s %u\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id,
@@ -523,7 +428,7 @@ bool select_profile(void* context, const char* transfer_id, const char* revision
 bool select_page(void* context, const char* transfer_id, const char* revision, std::size_t index)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) return false;
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
     char frame[192];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 PAGE_SELECT %.*s %s %s %u\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id,
@@ -534,7 +439,7 @@ bool select_page(void* context, const char* transfer_id, const char* revision, s
 bool report_button_press(void* context, const char* transfer_id, std::size_t slot)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) {
+    if (!*request.has_nonce || !local_action_allowed(request)) {
         return false;
     }
     char frame[128];
@@ -551,7 +456,8 @@ bool report_button_press(void* context, const char* transfer_id, std::size_t slo
 bool report_footer_press(void* context, const char* transfer_id, const char* revision, std::size_t slot)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce || slot >= footer_navigation_protocol::button_count) return false;
+    if (!*request.has_nonce || !local_action_allowed(request) ||
+        slot >= footer_navigation_protocol::button_count) return false;
     char frame[256];
     const int length = request.footer_mode->enabled()
         ? std::snprintf(frame, sizeof(frame), "DREAMPAD/1 FOOTER_PRESS_V2 %.*s %s %s %u\n",
@@ -566,8 +472,6 @@ bool report_footer_press(void* context, const char* transfer_id, const char* rev
                         static_cast<unsigned>(slot));
 #if DREAMPAD_TOUCH_DIAGNOSTICS
     navigation_trace.begin(slot == 0 ? "footer0" : "footer1", esp_timer_get_time());
-    navigation_trace.set_id(navigation_trace.request_transfer, transfer_id);
-    navigation_trace.tx_started_at(esp_timer_get_time());
 #endif
     const bool sent = send_frame(frame, length, sizeof(frame));
 #if DREAMPAD_EXPERIMENTAL_NAV_PAUSE
@@ -582,7 +486,7 @@ bool report_footer_press(void* context, const char* transfer_id, const char* rev
 bool report_button_long_press(void* context, const char* transfer_id, std::size_t slot)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) return false;
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
     char frame[128];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 TILE_LONG %.*s %s %u\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id,
@@ -597,7 +501,7 @@ bool report_button_long_press(void* context, const char* transfer_id, std::size_
 bool report_volume_change(void* context, const char* transfer_id, unsigned int value)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce || value > 100) return false;
+    if (!*request.has_nonce || !local_action_allowed(request) || value > 100) return false;
     char frame[128];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 VOLUME_SET %.*s %s %u\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id, value);
@@ -624,7 +528,7 @@ void save_and_report_brightness(void* context, unsigned value)
 bool report_volume_mute(void* context, const char* transfer_id, bool muted)
 {
     const auto& request = *static_cast<PageRequestContext*>(context);
-    if (!*request.has_nonce) return false;
+    if (!*request.has_nonce || !local_action_allowed(request)) return false;
     char frame[128];
     const int length = std::snprintf(frame, sizeof(frame), "DREAMPAD/1 VOLUME_MUTE %.*s %s %u\n",
                                      static_cast<int>(request.nonce->size()), request.nonce->data(), transfer_id,
@@ -646,51 +550,46 @@ uint32_t tick_ms()
 void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels)
 {
     auto* lcd = static_cast<esp_panel::drivers::LCD*>(lv_display_get_user_data(display));
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    if (navigation_trace.active && navigation_trace.refresh >= 0 && navigation_trace.first_flush < 0)
-        navigation_trace.first_flush = esp_timer_get_time();
-#endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-    touch_latency.flush_start(esp_timer_get_time(), static_cast<uint32_t>(area->x2 - area->x1 + 1),
-                              static_cast<uint32_t>(area->y2 - area->y1 + 1));
-#endif
 #if DREAMPAD_RENDER_DIAGNOSTICS
     const auto flush_started = esp_timer_get_time();
 #endif
 #if DREAMPAD_DOUBLE_BUFFER
     if (lv_display_flush_is_last(display)) {
+#if DREAMPAD_TOUCH_DIAGNOSTICS
+        if (navigation_trace.active && navigation_trace.refresh >= 0)
+            navigation_trace.swap = esp_timer_get_time();
+#endif
         if (!lcd->switchFrameBufferTo(pixels)) {
             fail("LCD frame buffer switch failed");
         }
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-        if (navigation_trace.active && navigation_trace.refresh >= 0 && navigation_trace.swap < 0)
-            navigation_trace.swap = esp_timer_get_time();
-#endif
         // Two completions cover an ISR racing the switch and DMA prefetch.
         xSemaphoreTake(refresh_semaphore, 0);
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-        if (navigation_trace.active && navigation_trace.swap >= 0 && navigation_trace.wait_start < 0)
-            navigation_trace.wait_start = esp_timer_get_time();
-#endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-        touch_latency.wait_start(esp_timer_get_time());
-#endif
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-        last_display_wait_start = esp_timer_get_time();
-        last_display_wait_end = -1;
-#endif
-#if CONFIG_APPTRACE_SV_ENABLE
-        SEGGER_SYSVIEW_OnUserStart(2);
-#endif
         for (int i = 0; i < 2; ++i) {
             if (xSemaphoreTake(refresh_semaphore, pdMS_TO_TICKS(1000)) != pdTRUE) {
                 fail("LCD frame buffer refresh timed out");
             }
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-            last_display_wait_end = esp_timer_get_time();
+#if DREAMPAD_FRAME_DIAGNOSTICS
+            // Task-side observation after the second DMA callback, not optical visibility.
+            if (i == 1 && page_frame.active) {
+                const auto observed_us = esp_timer_get_time();
+                ESP_LOGI(kTag, "PAGE_FRAME_DMA_COMPLETE transfer=%s page=%u commit_us=%" PRId64
+                         " observed_us=%" PRId64 " commit_to_observed_us=%" PRId64,
+                         page_frame.transfer.data(), page_frame.page, page_frame.commit_us,
+                         observed_us, observed_us - page_frame.commit_us);
+                page_frame.clear();
+            }
 #endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-            touch_latency.wait_complete(esp_timer_get_time(), i == 1);
+#if DREAMPAD_SNAPSHOT_DIAGNOSTICS
+            if (render_measurement.pending && snapshot_pixels) {
+                const auto snapshot_start = esp_timer_get_time();
+                std::memcpy(snapshot_pixels, pixels, kWidth * kHeight * 2);
+                const auto snapshot_done = esp_timer_get_time();
+                const bool identical = std::memcmp(snapshot_pixels, pixels, kWidth * kHeight * 2) == 0;
+                ESP_LOGI(kTag, "SNAPSHOT_DIAG copy_us=%" PRId64 " identical=%d free_psram=%u largest_psram=%u",
+                         snapshot_done - snapshot_start, identical,
+                         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+                         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+            }
 #endif
 #if DREAMPAD_TOUCH_DIAGNOSTICS
             if (navigation_trace.active && navigation_trace.swap >= 0) {
@@ -699,14 +598,11 @@ void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels)
             }
 #endif
         }
-#if CONFIG_APPTRACE_SV_ENABLE
-        SEGGER_SYSVIEW_OnUserStop(2);
-#endif
     }
 #else
 #if DREAMPAD_TOUCH_DIAGNOSTICS
     if (navigation_trace.active && navigation_trace.refresh >= 0)
-        navigation_trace.first_flush = navigation_trace.swap = esp_timer_get_time();
+        navigation_trace.swap = esp_timer_get_time();
 #endif
     if (!lcd->drawBitmap(area->x1, area->y1, area->x2 - area->x1 + 1,
                          area->y2 - area->y1 + 1, pixels)) {
@@ -721,9 +617,6 @@ void flush(lv_display_t* display, const lv_area_t* area, uint8_t* pixels)
                                      static_cast<uint64_t>(area->y2 - area->y1 + 1);
     }
 #endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-    touch_latency.flush_complete(esp_timer_get_time(), lv_display_flush_is_last(display));
-#endif
     lv_display_flush_ready(display);
 }
 
@@ -731,41 +624,11 @@ void read_touch(lv_indev_t* input, lv_indev_data_t* data)
 {
     esp_panel::drivers::TouchPoint point;
     auto* touch = static_cast<esp_panel::drivers::Touch*>(lv_indev_get_user_data(input));
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    const auto read_start_irq_seq = touch_irq_sequence_snapshot();
-#endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS || DREAMPAD_TOUCH_DIAGNOSTICS
-    const auto read_started = esp_timer_get_time();
-#endif
-#if CONFIG_APPTRACE_SV_ENABLE
-    SEGGER_SYSVIEW_OnUserStart(1);
-#endif
     const int count = touch->readPoints(&point, 1, 0);
-#if CONFIG_APPTRACE_SV_ENABLE
-    SEGGER_SYSVIEW_OnUserStop(1);
-#endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS || DREAMPAD_TOUCH_DIAGNOSTICS
-    const auto read_finished = esp_timer_get_time();
-#endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-    if (count > 0 && !touch_latency.down()) {
-        if (touch_report_ready) {
-            store_touch_latency(true);
-            touch_report_ready = false;
-        } else if (touch_latency.active()) {
-            store_touch_latency(false);
-        }
-    }
-    touch_latency.sample(read_finished, count > 0, read_finished - read_started);
-#endif
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    const auto read_end_irq_seq = touch_irq_sequence_snapshot();
-#endif
     static bool failed = false;
     if (count < 0) {
 #if DREAMPAD_TOUCH_DIAGNOSTICS
         navigation_trace = {};
-        touch_irq_timestamp_us.store(0, std::memory_order_relaxed);
 #endif
         if (!failed) {
             ESP_LOGE(kTag, "Touch read failed");
@@ -780,29 +643,7 @@ void read_touch(lv_indev_t* input, lv_indev_data_t* data)
     }
     data->state = count ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 #if DREAMPAD_TOUCH_DIAGNOSTICS
-    uint32_t irq_us = 0;
-    if (count > 0) irq_us = touch_irq_timestamp_us.exchange(0, std::memory_order_relaxed);
-    else touch_irq_timestamp_us.store(0, std::memory_order_relaxed);
-    const auto irq_consumed_at = esp_timer_get_time();
-    const auto irq_consumed_seq = touch_irq_sequence_snapshot();
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-    const auto detected_at = read_finished;
-#else
-    const auto detected_at = esp_timer_get_time();
-#endif
-    const auto irq_delta = static_cast<uint32_t>(static_cast<uint32_t>(detected_at) - irq_us);
-    const auto irq_time = irq_us ? detected_at - irq_delta : -1;
-    if (count > 0 && !navigation_trace.down) {
-        touch_read_context = {read_started, read_finished, last_unpressed_read, touch_handler_start,
-                              last_handler_end, last_notify_wake, last_display_wait_start,
-                              last_display_wait_end, irq_time, irq_consumed_at,
-                              last_unpressed_irq_seq, read_start_irq_seq, read_end_irq_seq,
-                              irq_consumed_seq};
-    } else if (count == 0) {
-        last_unpressed_read = detected_at;
-        last_unpressed_irq_seq = read_end_irq_seq;
-    }
-    navigation_trace.touch(count > 0, detected_at, irq_time);
+    navigation_trace.touch(count > 0, esp_timer_get_time());
 #endif
     if (count) {
         data->point.x = point.x;
@@ -869,8 +710,8 @@ extern "C" void app_main()
 #if DREAMPAD_RENDER_DIAGNOSTICS
     lv_display_add_event_cb(display, measure_refresh, LV_EVENT_ALL, nullptr);
 #endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-    lv_display_add_event_cb(display, touch_latency_refresh, LV_EVENT_ALL, nullptr);
+#if DREAMPAD_FRAME_DIAGNOSTICS
+    lv_display_add_event_cb(display, page_frame_refresh_event, LV_EVENT_ALL, nullptr);
 #endif
 
     auto* touch = lv_indev_create();
@@ -882,21 +723,6 @@ extern "C" void app_main()
     lv_indev_set_user_data(touch, board.getTouch());
     lv_indev_set_display(touch, display);
     lv_indev_set_read_cb(touch, read_touch);
-    auto* touch_read_timer = lv_indev_get_read_timer(touch);
-    if (!touch_read_timer) {
-        fail("LVGL touch read timer unavailable");
-    }
-    if (board.getTouch()->isInterruptEnabled()) {
-        touch_task_handle = xTaskGetCurrentTaskHandle();
-        if (!board.getTouch()->attachInterruptCallback(on_touch_interrupt)) {
-            fail("Touch interrupt callback initialization failed");
-        }
-    } else {
-        ESP_LOGW(kTag, "Touch interrupt unavailable; using periodic input reads");
-    }
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-    lv_indev_add_event_cb(touch, touch_latency_event, LV_EVENT_PRESSED, nullptr);
-#endif
 
     auto* staging_icons = static_cast<uint8_t*>(
         heap_caps_malloc(ProfilePageProtocol::icon_buffer_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
@@ -905,8 +731,12 @@ extern "C" void app_main()
     if (!staging_icons || !displayed_icons) {
         fail("Profile icon buffer allocation failed");
     }
-    constexpr std::size_t cache_reserve = 1024 * 1024;
+    constexpr std::size_t cache_reserve = DREAMPAD_SNAPSHOT_EXPERIMENT ? 3 * 1024 * 1024 : 1024 * 1024;
     const auto cache_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+#if DREAMPAD_SNAPSHOT_DIAGNOSTICS
+    snapshot_pixels = static_cast<uint8_t*>(heap_caps_malloc(kWidth * kHeight * 2, cache_caps));
+    if (!snapshot_pixels) fail("Snapshot allocation failed");
+#endif
     const auto free_psram = heap_caps_get_free_size(cache_caps);
     const auto largest = heap_caps_get_largest_free_block(cache_caps);
     const std::size_t cache_count = free_psram > cache_reserve
@@ -925,9 +755,6 @@ extern "C" void app_main()
     // These long-lived objects are too large for the main task's stack.
     static DemoUI ui(displayed_icons);
     ui.create(lv_screen_active());
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-    ui.set_navigation_click_handler(navigation_click, nullptr);
-#endif
     const auto nvs_error = nvs_flash_init();
     if (nvs_error != ESP_OK) {
         ESP_LOGE(kTag, "Cannot initialize NVS: %s", esp_err_to_name(nvs_error));
@@ -953,6 +780,26 @@ extern "C" void app_main()
     }
     if (!page_cache) ESP_LOGW(kTag, "Page cache unavailable; using full page transfers");
 
+#if DREAMPAD_SNAPSHOT_EXPERIMENT
+    static LocalSnapshotWorker snapshot_worker;
+    if (!snapshot_worker.start()) ESP_LOGE(kTag, "Cannot start snapshot worker");
+#endif
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+    auto* local_icons = static_cast<uint8_t*>(
+        heap_caps_malloc(ProfilePageProtocol::icon_buffer_bytes, cache_caps));
+    void* navigator_memory = heap_caps_malloc(sizeof(local_page_navigator::Navigator), cache_caps);
+    static ProfilePageProtocol local_page(local_icons, local_icons ? ProfilePageProtocol::icon_buffer_bytes : 0);
+    LocalNavigationContext local_navigation{};
+    if (local_icons && navigator_memory) {
+        local_navigation.navigator = new (navigator_memory) local_page_navigator::Navigator(
+            snapshot_worker, local_page, page_cache, &icon_cache);
+    } else {
+        ESP_LOGE(kTag, "Local navigation unavailable: cannot allocate PSRAM");
+        heap_caps_free(local_icons);
+        heap_caps_free(navigator_memory);
+    }
+#endif
+
     temperature_sensor_handle_t temperature_sensor = nullptr;
     temperature_sensor_config_t temperature_config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(-10, 80);
     auto temperature_error = temperature_sensor_install(&temperature_config, &temperature_sensor);
@@ -972,7 +819,7 @@ extern "C" void app_main()
     bool temperature_failed = false;
     static ProfilePageProtocol page_protocol(staging_icons, ProfilePageProtocol::icon_buffer_bytes);
     static footer_navigation_protocol::Protocol footer_protocol;
-    std::array<char, 512> input_line{};
+    std::array<char, DREAMPAD_LOCAL_NAV_EXPERIMENT ? 1024 : 512> input_line{};
     std::size_t input_line_size = 0;
     bool input_line_overflow = false;
     std::array<char, UsbProbe::token_size> active_nonce{};
@@ -980,13 +827,17 @@ extern "C" void app_main()
     std::array<char, 32> pending_page_transfer{};
     bool pending_page_cache = false;
     bool pending_page_prefetch = false;
+    unsigned page_presentations = 0;
     bool has_active_nonce = false;
     footer_revision_mode::Negotiation footer_mode;
-    static cache_pin_protocol::Protocol cache_pins;
 
     usb_serial_jtag_driver_config_t usb_config{kUsbTxBufferBytes, 4096};
     ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb_config));
-    PageRequestContext page_request{&active_nonce, &has_active_nonce, &footer_mode};
+    PageRequestContext page_request{&active_nonce, &has_active_nonce, &footer_mode
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+        , &local_navigation
+#endif
+    };
     ui.set_page_request_handler(request_profile_page, &page_request);
     ui.set_profile_handlers(request_profile_list, select_profile, &page_request);
     ui.set_page_menu_handlers(request_page_list, select_page);
@@ -1037,8 +888,21 @@ extern "C" void app_main()
     uint32_t sd_health_time = 0;
     bool sd_health_valid = false;
     uint64_t sd_total = 0, sd_free = 0;
+#if DREAMPAD_ADAPTIVE_CACHE_EXPERIMENT
+    static cache_pin_protocol::Protocol cache_pins;
+#endif
     const auto clear_session = [&] {
+#if DREAMPAD_FRAME_DIAGNOSTICS
+        cancel_page_frame("session_ended");
+#endif
         has_active_nonce = false;
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+        if (local_navigation.navigator && !local_navigation.navigator->disconnect())
+            ESP_LOGE(kTag, "Cannot release local navigation after disconnect");
+        ++local_navigation.navigation_epoch;
+        local_navigation.local_view = false;
+        local_navigation.next_event_send = 0;
+#endif
         footer_mode.reset();
 #if DREAMPAD_EXPERIMENTAL_NAV_PAUSE
         resume_navigation_refresh();
@@ -1048,8 +912,11 @@ extern "C" void app_main()
 #endif
         pending_page_cache = false;
         pending_page_prefetch = false;
-        if (page_cache && !cache_pins.reset_session(*page_cache))
+#if DREAMPAD_ADAPTIVE_CACHE_EXPERIMENT
+        if (page_cache && !cache_pins.reset_session(*page_cache)) {
             ESP_LOGW(kTag, "Cannot clear cache pins after disconnect");
+        }
+#endif
         page_protocol.abort();
         host_clock.clear();
         input_line_size = 0;
@@ -1060,25 +927,16 @@ extern "C" void app_main()
         cpu_last_time = 0;
     };
     const auto process_page_result = [&](const ProfilePageProtocol::Result& result, std::string_view nonce) {
-        if (result.type == ProfilePageProtocol::Type::begin && pending_page_prefetch &&
-            result.transfer_id != std::string_view(pending_page_transfer.data(), pending_page_transfer.size())) {
-            page_protocol.abort();
-            pending_page_cache = false;
-            pending_page_prefetch = false;
-            char reply[128];
-            const int length = std::snprintf(reply, sizeof(reply), "DREAMPAD/1 PAGE_ERROR %.*s %.*s invalid-page\n",
-                                             static_cast<int>(nonce.size()), nonce.data(),
-                                             static_cast<int>(result.transfer_id.size()), result.transfer_id.data());
-            if (!send_frame(reply, length, sizeof(reply))) ESP_LOGW(kTag, "Page error reply could not be sent");
-            ESP_LOGW(kTag, "Unexpected page transfer during prefetch");
-            return;
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+        if (result.type == ProfilePageProtocol::Type::begin && !pending_page_prefetch &&
+            local_navigation.navigator) {
+            ++local_navigation.navigation_epoch;
+            if (!local_navigation.navigator->pause()) ESP_LOGE(kTag, "Cannot suspend local navigation");
         }
+#endif
 #if DREAMPAD_TOUCH_DIAGNOSTICS
-        if (result.type == ProfilePageProtocol::Type::begin && !pending_page_prefetch) {
+        if (result.type == ProfilePageProtocol::Type::begin)
             navigation_trace.response_at(esp_timer_get_time());
-            navigation_trace.first_page_frame_at(esp_timer_get_time());
-            navigation_trace.set_id(navigation_trace.page_transfer, result.transfer_id);
-        }
 #endif
 #if DREAMPAD_PAGE_DIAGNOSTICS
         if (result.type == ProfilePageProtocol::Type::begin && !pending_page_cache) {
@@ -1186,16 +1044,30 @@ extern "C" void app_main()
             pending_page_cache = false;
             pending_page_prefetch = false;
             if (prefetched) {
-                char reply[128];
-                const int length = cache_stored
-                    ? std::snprintf(reply, sizeof(reply), "DREAMPAD/1 PAGE_OK %.*s %.*s %u\n",
-                                    static_cast<int>(nonce.size()), nonce.data(),
-                                    static_cast<int>(result.transfer_id.size()), result.transfer_id.data(),
-                                    static_cast<unsigned>(result.page_index))
-                    : std::snprintf(reply, sizeof(reply), "DREAMPAD/1 PAGE_ERROR %.*s %.*s cache-unavailable\n",
-                                    static_cast<int>(nonce.size()), nonce.data(),
-                                    static_cast<int>(result.transfer_id.size()), result.transfer_id.data());
-                if (!send_frame(reply, length, sizeof(reply))) ESP_LOGW(kTag, "Prefetch reply could not be sent");
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+                local_page_navigator::remote_page_committed(local_navigation.local_view, true);
+#endif
+#if DREAMPAD_ADAPTIVE_CACHE_EXPERIMENT
+                if (!cache_stored) {
+                    char reply[128];
+                    const int length = std::snprintf(reply, sizeof(reply),
+                        "DREAMPAD/1 PAGE_ERROR %.*s %.*s cache-unavailable\n",
+                        static_cast<int>(nonce.size()), nonce.data(),
+                        static_cast<int>(result.transfer_id.size()), result.transfer_id.data());
+                    if (!send_frame(reply, length, sizeof(reply))) ESP_LOGW(kTag, "Prefetch error reply failed");
+                    return;
+                }
+#endif
+                ESP_LOGI(kTag, "PREFETCH_DIAG status=stored presentations=%u", page_presentations);
+                char acknowledgement[128];
+                const int length = std::snprintf(acknowledgement, sizeof(acknowledgement),
+                    "DREAMPAD/1 PAGE_OK %.*s %.*s %u\n",
+                    static_cast<int>(nonce.size()), nonce.data(),
+                    static_cast<int>(result.transfer_id.size()), result.transfer_id.data(),
+                    static_cast<unsigned int>(result.page_index));
+                if (!send_frame(acknowledgement, length, sizeof(acknowledgement))) {
+                    ESP_LOGW(kTag, "Prefetch acknowledgement could not be sent");
+                }
                 return;
             }
 #if DREAMPAD_RENDER_DIAGNOSTICS
@@ -1206,7 +1078,17 @@ extern "C" void app_main()
 #if DREAMPAD_TOUCH_DIAGNOSTICS
             navigation_trace.commit_at(esp_timer_get_time(), static_cast<int>(page_protocol.page_index()));
 #endif
+#if DREAMPAD_FRAME_DIAGNOSTICS
+            begin_page_frame(result.transfer_id, static_cast<unsigned>(page_protocol.page_index()));
+#endif
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+            local_page_navigator::remote_page_committed(local_navigation.local_view, false);
+#endif
             ui.set_profile_page(page_protocol, result.transfer_id);
+#if DREAMPAD_FRAME_DIAGNOSTICS
+            if (page_frame.active && !page_frame.setup_complete()) cancel_page_frame("no_invalidation");
+#endif
+            ++page_presentations;
 #if DREAMPAD_EXPERIMENTAL_NAV_PAUSE
             resume_navigation_refresh();
 #endif
@@ -1239,8 +1121,96 @@ extern "C" void app_main()
         if (navigation_refresh_deadline && esp_timer_get_time() >= navigation_refresh_deadline)
             resume_navigation_refresh();
 #endif
+#if DREAMPAD_SNAPSHOT_EXPERIMENT
+        LocalSnapshotWorker::Response snapshot_response{};
+        while (snapshot_worker.receive(snapshot_response)) {
+            if (has_active_nonce && std::string_view(snapshot_response.nonce.data(), 32) ==
+                    std::string_view(active_nonce.data(), active_nonce.size()) &&
+                !send_frame(snapshot_response.frame.data(), static_cast<int>(snapshot_response.length),
+                            snapshot_response.frame.size())) {
+                ESP_LOGW(kTag, "Snapshot acknowledgement could not be sent");
+            }
+        }
+#endif
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+        if (local_navigation.navigator) {
+            auto& navigation = *local_navigation.navigator;
+            if (navigation.prefetching()) {
+                const auto result = navigation.poll_prefetch();
+                if (result != local_page_navigator::Result::waiting && page_cache) {
+                    ESP_LOGI(kTag, "LOCAL_CACHE_DIAG pages=%u complete=%u icons=%u capacity=%u",
+                             static_cast<unsigned>(page_cache->local_count()),
+                             static_cast<unsigned>(navigation.complete_cached_pages()),
+                             static_cast<unsigned>(icon_cache.used()),
+                             static_cast<unsigned>(icon_cache.capacity()));
+                }
+                if (result == local_page_navigator::Result::io_error ||
+                    result == local_page_navigator::Result::incomplete)
+                    ESP_LOGW(kTag, "Local prefetch could not cache a complete page");
+            } else if (navigation.armed() && !local_navigation.requested &&
+                       !page_protocol.active() && !pending_page_cache) {
+                const auto result = navigation.advance_prefetch();
+                if (result == local_page_navigator::Result::io_error)
+                    ESP_LOGW(kTag, "Local prefetch worker failed");
+            }
+        }
+        if (local_navigation.navigator && local_navigation.requested) {
+            auto& navigation = *local_navigation.navigator;
+            const auto result = navigation.poll();
+            if (result != local_page_navigator::Result::waiting) {
+                local_navigation.requested = false;
+                const bool current = has_active_nonce && active_transport == ActiveTransport::usb &&
+                    local_navigation.request_epoch == local_navigation.navigation_epoch &&
+                    ui.current_profile_transfer() == std::string_view(local_navigation.source_transfer.data()) &&
+                    !page_protocol.active() && !pending_page_cache;
+                if (result == local_page_navigator::Result::ready && current) {
+                    ui.set_profile_page(navigation.page(), navigation.transfer());
+                    if (navigation.commit() == local_page_navigator::Result::ok) {
+                        local_navigation.local_view = true;
+                        local_navigation.next_event_send = 0;
+                        ++page_presentations;
+                    } else {
+                        ESP_LOGE(kTag, "Cannot commit local page; closing host session");
+                        clear_session();
+                        active_transport = ActiveTransport::none;
+                    }
+                } else {
+                    if (result == local_page_navigator::Result::ready && !navigation.discard())
+                        ESP_LOGE(kTag, "Cannot discard stale local page");
+                    if (current) {
+                        ESP_LOGW(kTag, "Local page unavailable; requesting page from DreamApp");
+                        if (!navigation.pause() ||
+                            !send_remote_page_request(page_request, local_navigation.source_transfer.data(),
+                                                      local_navigation.requested_index))
+                            ESP_LOGE(kTag, "Cannot request fallback page");
+                    }
+                }
+            }
+        }
+        if (local_navigation.navigator && has_active_nonce && active_transport == ActiveTransport::usb &&
+            local_navigation.navigator->pending() && esp_timer_get_time() >= local_navigation.next_event_send) {
+            std::array<char, 256> frame{};
+            std::size_t length = 0;
+            const std::string_view nonce(active_nonce.data(), active_nonce.size());
+            if (local_activation_wire::event_frame(*local_navigation.navigator->pending(), nonce, frame, length) &&
+                send_frame(frame.data(), static_cast<int>(length), frame.size())) {
+                local_navigation.next_event_send = esp_timer_get_time() + 250000;
+            } else {
+                ESP_LOGW(kTag, "Cannot send local activation event");
+                local_navigation.next_event_send = esp_timer_get_time() + 1000000;
+            }
+        }
+#endif
         char input[1024];
         int received = usb_serial_jtag_read_bytes(input, sizeof(input), page_protocol.active() ? 1 : 0);
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+        if (active_transport != ActiveTransport::none &&
+            host_connection.expired(tick_ms(), usb_serial_jtag_is_connected())) {
+            clear_session();
+            active_transport = ActiveTransport::none;
+            ESP_LOGI(kTag, "Host connection timed out before receiving new data");
+        }
+#endif
         if (received > 0 && active_transport != ActiveTransport::usb) {
             clear_session();
             active_transport = ActiveTransport::usb;
@@ -1268,22 +1238,12 @@ extern "C" void app_main()
                 --input_line_size;
             }
             const std::string_view line(input_line.data(), input_line_size);
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-            if (!input_line_overflow && line == "DREAMPAD/1 TOUCH_LATENCY_DUMP") {
-                dump_touch_latency();
-            } else
-#endif
             if (input_line_overflow) {
                 ESP_LOGW(kTag, "Oversized USB protocol line discarded");
             } else if (!token.empty()) {
-                if (!has_active_nonce || token != std::string_view(active_nonce.data(), active_nonce.size())) {
-                    footer_mode.reset();
-                    pending_page_cache = false;
-                    pending_page_prefetch = false;
-                    page_protocol.abort();
-                }
                 std::copy(token.begin(), token.end(), active_nonce.begin());
                 has_active_nonce = true;
+                footer_mode.reset();
                 host_connection.start(tick_ms());
             } else if (has_active_nonce) {
                 const std::string_view nonce(active_nonce.data(), active_nonce.size());
@@ -1291,14 +1251,133 @@ extern "C" void app_main()
                     if (footer_mode.negotiate(line, nonce)) {
                         char reply[96];
                         const int length = std::snprintf(reply, sizeof(reply), "DREAMPAD/1 FOOTER_MODE_OK %.*s 2\n",
-                                                        static_cast<int>(nonce.size()), nonce.data());
+                            static_cast<int>(nonce.size()), nonce.data());
                         if (!send_frame(reply, length, sizeof(reply))) {
                             footer_mode.reset();
                             ESP_LOGW(kTag, "Footer mode acknowledgement could not be sent");
                         }
-                    } else ESP_LOGW(kTag, "Invalid footer mode request");
+                    } else {
+                        ESP_LOGW(kTag, "Invalid footer mode request");
+                    }
+#if DREAMPAD_SNAPSHOT_EXPERIMENT
+                } else if (line.starts_with("DREAMPAD/1 SNAP_KEEPALIVE ")) {
+                    if (line.substr(sizeof("DREAMPAD/1 SNAP_KEEPALIVE ") - 1) != nonce)
+                        ESP_LOGW(kTag, "Invalid snapshot keepalive");
+                } else if (line.starts_with("DREAMPAD/1 SNAP_") && active_transport == ActiveTransport::usb) {
+                    if (!snapshot_worker.submit(nonce, line)) {
+                        const auto nonce_start = line.find(' ', sizeof("DREAMPAD/1 ") - 1);
+                        const auto transaction_start = nonce_start == std::string_view::npos
+                            ? nonce_start : line.find(' ', nonce_start + 1);
+                        const auto transaction_end = transaction_start == std::string_view::npos
+                            ? transaction_start : line.find(' ', transaction_start + 1);
+                        const auto supplied_nonce = nonce_start == std::string_view::npos ||
+                                transaction_start == std::string_view::npos
+                            ? std::string_view{} : line.substr(nonce_start + 1, transaction_start - nonce_start - 1);
+                        const auto transaction = transaction_start == std::string_view::npos ? std::string_view{}
+                            : line.substr(transaction_start + 1, transaction_end == std::string_view::npos
+                                ? std::string_view::npos : transaction_end - transaction_start - 1);
+                        if (supplied_nonce == nonce && local_snapshot_wire::hex_token(transaction, 32)) {
+                            char reply[160];
+                            const int length = std::snprintf(reply, sizeof(reply),
+                                "DREAMPAD/1 SNAP_RESULT %.*s %.*s BUSY 0 0\n",
+                                static_cast<int>(nonce.size()), nonce.data(),
+                                static_cast<int>(transaction.size()), transaction.data());
+                            if (!send_frame(reply, length, sizeof(reply))) ESP_LOGW(kTag, "Snapshot busy reply failed");
+                        } else {
+                            ESP_LOGW(kTag, "Invalid or busy snapshot request");
+                        }
+                    }
+#endif
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+                } else if (line.starts_with("DREAMPAD/1 LOCAL_ARM ")) {
+                    local_activation_wire::ArmRequest arm{};
+                    if (!local_activation_wire::arm_request(line, nonce, arm)) {
+                        ESP_LOGW(kTag, "Invalid local navigation authorization");
+                    } else {
+                        auto* navigation = local_navigation.navigator;
+                        const std::string_view session(arm.session.data(), arm.session.size());
+                        const std::string_view revision(arm.revision.data(), arm.revision.size());
+                        const std::string_view displayed(arm.displayed_transfer.data(), arm.displayed_transfer.size());
+                        bool accepted = false;
+                        if (navigation && snapshot_worker.available() && !local_navigation.requested &&
+                            !page_protocol.active() && !pending_page_cache &&
+                            ui.current_profile_transfer() == displayed &&
+                            (!local_navigation.local_view || navigation->actions_allowed())) {
+                            const auto connected = navigation->connect(session);
+                            accepted = connected == local_page_navigator::Result::ok &&
+                                navigation->authorize(revision, arm.generation, arm.profile_ordinal,
+                                                      arm.profile.view(), arm.page_count) ==
+                                    local_page_navigator::Result::ok;
+                            if (accepted) local_navigation.local_view = false;
+                        }
+                        char reply[128];
+                        const int length = std::snprintf(reply, sizeof(reply), "DREAMPAD/1 LOCAL_ARM_%s %.*s %.*s\n",
+                            accepted ? "OK" : "ERROR", static_cast<int>(nonce.size()), nonce.data(),
+                            static_cast<int>(session.size()), session.data());
+                        if (!send_frame(reply, length, sizeof(reply))) {
+                            if (accepted && !navigation->pause()) ESP_LOGE(kTag, "Cannot suspend local navigation");
+                            ESP_LOGW(kTag, "Local navigation authorization reply failed");
+                        }
+                    }
+                } else if (line.starts_with("DREAMPAD/1 LOCAL_PLAN ")) {
+                    local_activation_wire::PrefetchPlan plan{};
+                    if (!local_activation_wire::prefetch_plan(line, nonce, plan)) {
+                        ESP_LOGW(kTag, "Invalid local prefetch plan");
+                    } else {
+                        auto* navigation = local_navigation.navigator;
+                        const std::string_view session(plan.session.data(), plan.session.size());
+                        const std::string_view revision(plan.revision.data(), plan.revision.size());
+                        const std::string_view displayed(plan.displayed_transfer.data(), plan.displayed_transfer.size());
+                        const std::string_view plan_id(plan.plan_id.data(), plan.plan_id.size());
+                        auto result = local_page_navigator::Result::stale;
+                        if (navigation && snapshot_worker.available() && !local_navigation.requested &&
+                            !page_protocol.active() && !pending_page_cache &&
+                            ui.current_profile_transfer() == displayed &&
+                            (!local_navigation.local_view || navigation->actions_allowed())) {
+                            result = navigation->set_prefetch_plan(session, revision, plan.generation,
+                                                                   plan.targets, plan.count);
+                        }
+                        const char* status = result == local_page_navigator::Result::ok ? "OK" :
+                            result == local_page_navigator::Result::busy ? "BUSY" : "ERROR";
+                        char reply[160];
+                        const int length = std::snprintf(reply, sizeof(reply),
+                            "DREAMPAD/1 LOCAL_PLAN_%s %.*s %.*s %.*s\n", status,
+                            static_cast<int>(nonce.size()), nonce.data(),
+                            static_cast<int>(session.size()), session.data(),
+                            static_cast<int>(plan_id.size()), plan_id.data());
+                        if (!send_frame(reply, length, sizeof(reply)))
+                            ESP_LOGW(kTag, "Local prefetch plan reply failed");
+                    }
+                } else if (line.starts_with("DREAMPAD/1 LOCAL_DISARM ")) {
+                    std::string_view session;
+                    if (!local_activation_wire::disarm_request(line, nonce, session)) {
+                        ESP_LOGW(kTag, "Invalid local navigation disarm request");
+                    } else {
+                        auto* navigation = local_navigation.navigator;
+                        const auto result = navigation ? navigation->pause_session(session) :
+                            local_page_navigator::Result::stale;
+                        if (result != local_page_navigator::Result::stale)
+                            ++local_navigation.navigation_epoch;
+                        const char* status = result == local_page_navigator::Result::ok ? "OK" :
+                            result == local_page_navigator::Result::busy ? "BUSY" : "ERROR";
+                        char reply[128];
+                        const int length = std::snprintf(reply, sizeof(reply), "DREAMPAD/1 LOCAL_DISARM_%s %.*s %.*s\n",
+                            status, static_cast<int>(nonce.size()), nonce.data(),
+                            static_cast<int>(session.size()), session.data());
+                        if (!send_frame(reply, length, sizeof(reply)))
+                            ESP_LOGW(kTag, "Local navigation disarm reply failed");
+                    }
+                } else if (line.starts_with("DREAMPAD/1 LOCAL_ACK ")) {
+                    if (!local_navigation.navigator || local_navigation.navigator->acknowledge_frame(line, nonce) !=
+                            local_page_activation::Result::ok) {
+                        ESP_LOGW(kTag, "Invalid or stale local activation acknowledgement");
+                    } else {
+                        local_navigation.next_event_send = 0;
+                    }
+#endif
+#if DREAMPAD_ADAPTIVE_CACHE_EXPERIMENT
                 } else if (line.starts_with("DREAMPAD/1 CACHE_PIN_") &&
-                           active_transport == ActiveTransport::usb && page_cache) {
+                    active_transport == ActiveTransport::usb && page_cache) {
                     if (page_protocol.active()) {
                         ESP_LOGW(kTag, "Cache pin request rejected during a page transfer");
                     } else {
@@ -1312,49 +1391,58 @@ extern "C" void app_main()
                                 status, static_cast<int>(nonce.size()), nonce.data(),
                                 static_cast<int>(result.transfer.size()), result.transfer.data(),
                                 static_cast<unsigned>(result.sequence));
-                            if (!send_frame(reply, length, sizeof(reply))) ESP_LOGW(kTag, "Cache pin reply failed");
+                            if (!send_frame(reply, length, sizeof(reply))) {
+                                ESP_LOGW(kTag, "Cache pin acknowledgement could not be sent");
+                            }
                         } else if (result.type == cache_pin_protocol::Type::invalid) {
                             char reply[96];
                             const int length = std::snprintf(reply, sizeof(reply),
                                 "DREAMPAD/1 CACHE_PIN_ERROR %.*s invalid-transaction\n",
                                 static_cast<int>(nonce.size()), nonce.data());
-                            if (!send_frame(reply, length, sizeof(reply))) ESP_LOGW(kTag, "Cache pin error reply failed");
+                            if (!send_frame(reply, length, sizeof(reply))) {
+                                ESP_LOGW(kTag, "Cache pin error could not be sent");
+                            }
                         }
                     }
+#endif
                 } else if (line.starts_with("DREAMPAD/1 PAGE_ABORT ") &&
-                           active_transport == ActiveTransport::usb) {
+                    active_transport == ActiveTransport::usb) {
                     char expected[128];
-                    const int length = std::snprintf(expected, sizeof(expected), "DREAMPAD/1 PAGE_ABORT %.*s %.*s",
+                    const int expected_length = std::snprintf(expected, sizeof(expected),
+                        "DREAMPAD/1 PAGE_ABORT %.*s %.*s",
                         static_cast<int>(nonce.size()), nonce.data(),
                         static_cast<int>(pending_page_transfer.size()), pending_page_transfer.data());
-                    if (pending_page_prefetch && length > 0 && static_cast<std::size_t>(length) < sizeof(expected) &&
-                        line == std::string_view(expected, static_cast<std::size_t>(length))) {
+                    if (pending_page_prefetch && expected_length > 0 &&
+                        static_cast<std::size_t>(expected_length) < sizeof(expected) &&
+                        line == std::string_view(expected, static_cast<std::size_t>(expected_length))) {
                         page_protocol.abort();
                         pending_page_cache = false;
                         pending_page_prefetch = false;
+                        ESP_LOGI(kTag, "PREFETCH_DIAG status=aborted presentations=%u", page_presentations);
                         char reply[128];
-                        const int reply_length = std::snprintf(reply, sizeof(reply), "DREAMPAD/1 PAGE_ABORTED %.*s %.*s\n",
+                        const int length = std::snprintf(reply, sizeof(reply), "DREAMPAD/1 PAGE_ABORTED %.*s %.*s\n",
                             static_cast<int>(nonce.size()), nonce.data(),
                             static_cast<int>(pending_page_transfer.size()), pending_page_transfer.data());
-                        if (!send_frame(reply, reply_length, sizeof(reply))) ESP_LOGW(kTag, "Prefetch abort reply failed");
-                    } else ESP_LOGW(kTag, "Invalid prefetch abort");
-                } else if ((line.starts_with("DREAMPAD/1 PAGE_LOAD ") ||
-                            line.starts_with("DREAMPAD/1 PAGE_PREFETCH ")) &&
+                        if (!send_frame(reply, length, sizeof(reply))) ESP_LOGW(kTag, "Prefetch abort reply failed");
+                    } else {
+                        ESP_LOGW(kTag, "Invalid prefetch abort");
+                    }
+                } else if ((line.starts_with("DREAMPAD/1 PAGE_LOAD ") || line.starts_with("DREAMPAD/1 PAGE_PREFETCH ")) &&
                     active_transport == ActiveTransport::usb && page_cache) {
                     PageCache::Request request{};
                     const bool prefetch = line.starts_with("DREAMPAD/1 PAGE_PREFETCH ");
                     if (!PageCache::parse_request(line, nonce, request, prefetch)) {
                         ESP_LOGW(kTag, "Invalid page cache request");
                     } else {
-                        if (!prefetch && !cache_pins.clear_pins(*page_cache))
-                            ESP_LOGW(kTag, "Cannot clear cache pins after navigation");
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-                        const auto nav_cache_lookup_started = esp_timer_get_time();
-                        if (!prefetch) {
-                            navigation_trace.response_at(nav_cache_lookup_started);
-                            navigation_trace.cache_lookup_started_at(nav_cache_lookup_started);
-                            navigation_trace.set_id(navigation_trace.page_transfer, request.transfer);
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+                        if (!prefetch && local_navigation.navigator) {
+                            ++local_navigation.navigation_epoch;
+                            if (!local_navigation.navigator->pause())
+                                ESP_LOGE(kTag, "Cannot suspend local navigation");
                         }
+#endif
+#if DREAMPAD_TOUCH_DIAGNOSTICS
+                        navigation_trace.response_at(esp_timer_get_time());
 #endif
 #if DREAMPAD_PAGE_DIAGNOSTICS
                         page_measurement = {};
@@ -1394,9 +1482,6 @@ extern "C" void app_main()
                             }
                             hit = hit && page_protocol.set_cached_transfer(request.transfer);
                         }
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-                        if (!prefetch) navigation_trace.cache_decided_at(hit, esp_timer_get_time());
-#endif
 #if DREAMPAD_PAGE_DIAGNOSTICS
                         ESP_LOGI(kTag, "PAGE_DIAG cache=%s lookup_us=%" PRId64
                                  " ram_hits=%u sd_hits=%u sd_read_us=%" PRId64,
@@ -1408,31 +1493,43 @@ extern "C" void app_main()
                         char reply[256];
                         if (hit) {
                             if (!prefetch) {
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+                            local_page_navigator::remote_page_committed(local_navigation.local_view, false);
+#endif
 #if DREAMPAD_RENDER_DIAGNOSTICS
-                                render_measurement = {};
-                                render_measurement.pending = true;
-                                render_measurement.commit_started = esp_timer_get_time();
+                            render_measurement = {};
+                            render_measurement.pending = true;
+                            render_measurement.commit_started = esp_timer_get_time();
 #endif
 #if DREAMPAD_TOUCH_DIAGNOSTICS
-                                navigation_trace.commit_at(esp_timer_get_time(),
-                                                           static_cast<int>(page_protocol.page_index()));
+                            navigation_trace.commit_at(esp_timer_get_time(),
+                                                       static_cast<int>(page_protocol.page_index()));
 #endif
-                                ui.set_profile_page(page_protocol, request.transfer);
+#if DREAMPAD_FRAME_DIAGNOSTICS
+                            begin_page_frame(request.transfer, static_cast<unsigned>(page_protocol.page_index()));
+#endif
+                            ui.set_profile_page(page_protocol, request.transfer);
+#if DREAMPAD_FRAME_DIAGNOSTICS
+                            if (page_frame.active && !page_frame.setup_complete()) cancel_page_frame("no_invalidation");
+#endif
+                            ++page_presentations;
 #if DREAMPAD_EXPERIMENTAL_NAV_PAUSE
-                                resume_navigation_refresh();
+                            resume_navigation_refresh();
 #endif
 #if DREAMPAD_RENDER_DIAGNOSTICS
-                                render_measurement.setup_us = esp_timer_get_time() - render_measurement.commit_started;
+                            render_measurement.setup_us = esp_timer_get_time() - render_measurement.commit_started;
 #endif
 #if DREAMPAD_TOUCH_DIAGNOSTICS
-                                if (navigation_trace.commit >= 0) navigation_trace.setup = esp_timer_get_time();
+                            if (navigation_trace.commit >= 0) navigation_trace.setup = esp_timer_get_time();
 #endif
 #if DREAMPAD_PAGE_DIAGNOSTICS
-                                ESP_LOGI(kTag, "PAGE_DIAG cache_hit_us=%" PRId64 " sd_read_us=%" PRId64
-                                         " ram_hits=%u sd_hits=%u",
-                                         esp_timer_get_time() - page_measurement.started,
-                                         page_measurement.sd_read_us, page_measurement.ram_hits, page_measurement.sd_hits);
+                            ESP_LOGI(kTag, "PAGE_DIAG cache_hit_us=%" PRId64 " sd_read_us=%" PRId64
+                                     " ram_hits=%u sd_hits=%u",
+                                     esp_timer_get_time() - page_measurement.started,
+                                     page_measurement.sd_read_us, page_measurement.ram_hits, page_measurement.sd_hits);
 #endif
+                            } else {
+                                ESP_LOGI(kTag, "PREFETCH_DIAG status=hit presentations=%u", page_presentations);
                             }
                             const int length = std::snprintf(reply, sizeof(reply),
                                 "DREAMPAD/1 PAGE_HIT %.*s %.*s\nDREAMPAD/1 PAGE_OK %.*s %.*s %u\n",
@@ -1623,8 +1720,8 @@ extern "C" void app_main()
                     "\nDREAMPAD/1 PONG %.*s\nDREAMPAD/1 STAT %.*s %" PRIu64 " %u %u %u %u\n"
                     "DREAMPAD/1 INFO %.*s %.31s %s\n"
                     "DREAMPAD/1 CAPS %.*s page-v1 page-nav-v1 page-flow-v1 tile-press-v1 icon-raw-v1 "
-                    "icon-bulk-v1 icon-fit-v1 clock-v1 header-clock-size-v1 theme-v1 home-v1 health-v1 profile-menu-v1 "
-                    "home-nav-v1 profile-grid-v1 grid-20-v1 page-menu-v1 page-display-v1 icon-background-v1 tile-long-v1 tile-state-v1 display-dim-v1 device-health-v1 footer-nav-v1 footer-state-v1 footer-revision-v1 footer-mode-v1%s%s%s\n",
+                    "icon-bulk-v1 icon-fit-v1 clock-v1 theme-v1 home-v1 health-v1 profile-menu-v1 "
+                    "home-nav-v1 profile-grid-v1 grid-20-v1 page-menu-v1 page-display-v1 header-clock-size-v1 icon-background-v1 tile-long-v1 tile-state-v1 display-dim-v1 device-health-v1 footer-nav-v1 footer-state-v1 footer-revision-v1 footer-mode-v1%s%s%s%s%s%s%s\n",
                     static_cast<int>(token.size()), token.data(),
                     static_cast<int>(token.size()), token.data(),
                     static_cast<uint64_t>(esp_timer_get_time() / 1000000),
@@ -1637,8 +1734,26 @@ extern "C" void app_main()
                     static_cast<int>(token.size()), token.data(),
                     (cached_icons || sd_scratch) ? " icon-cache-v1 icon-cache-v2" : "",
                     sd_scratch ? " icon-sd-v1" : "",
-                    page_cache && active_transport == ActiveTransport::usb
-                        ? " page-cache-v1 page-prefetch-v1 cache-pin-v1" : "");
+                    page_cache && active_transport == ActiveTransport::usb ? " page-cache-v1 page-prefetch-v1" : "",
+#if DREAMPAD_ADAPTIVE_CACHE_EXPERIMENT
+                    page_cache && active_transport == ActiveTransport::usb ? " cache-pin-v1" : "",
+#else
+                    "",
+#endif
+#if DREAMPAD_SNAPSHOT_EXPERIMENT
+                    snapshot_worker.available() && active_transport == ActiveTransport::usb ? " snapshot-sync-v2" : "",
+#else
+                    "",
+#endif
+#if DREAMPAD_LOCAL_NAV_EXPERIMENT
+                    local_navigation.navigator && snapshot_worker.available() && active_transport == ActiveTransport::usb
+                        ? " local-page-v2" : "",
+                    local_navigation.navigator && page_cache && snapshot_worker.available() &&
+                            active_transport == ActiveTransport::usb ? " local-prefetch-v1" : ""
+#else
+                    "", ""
+#endif
+                    );
                 if (!send_frame(reply, length, sizeof(reply))) {
                     ESP_LOGW(kTag, "Probe reply could not be sent");
                 }
@@ -1737,29 +1852,8 @@ extern "C" void app_main()
             ESP_LOGI(kTag, "Host connection timed out");
         }
         ui.set_clock(host_clock.valid(), host_clock.seconds(tick_ms()));
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS || DREAMPAD_TOUCH_DIAGNOSTICS
-        const auto handler_started = esp_timer_get_time();
-#endif
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-        touch_handler_start = handler_started;
-#endif
         const uint32_t delay_ms = std::clamp(lv_timer_handler(), uint32_t{5},
                                              page_protocol.active() ? uint32_t{5} : uint32_t{20});
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS || DREAMPAD_TOUCH_DIAGNOSTICS
-        const auto handler_finished = esp_timer_get_time();
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-        last_handler_end = handler_finished;
-#endif
-#endif
-#if DREAMPAD_INPUT_LATENCY_DIAGNOSTICS
-        touch_latency.handler(handler_finished - handler_started);
-        if (touch_report_ready) {
-            touch_report_ready = false;
-            store_touch_latency(true);
-        } else if (touch_latency.expire(handler_finished)) {
-            store_touch_latency(false);
-        }
-#endif
         if (!reported_stack && tick_ms() - started >= 5000) {
             ESP_LOGI(kTag, "Minimum free main stack: %u bytes",
                      static_cast<unsigned int>(uxTaskGetStackHighWaterMark(nullptr)));
@@ -1778,12 +1872,7 @@ extern "C" void app_main()
             taskYIELD();
         } else {
             active_batches = 0;
-            if (ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(delay_ms))) > 0) {
-#if DREAMPAD_TOUCH_DIAGNOSTICS
-                last_notify_wake = esp_timer_get_time();
-#endif
-                lv_timer_ready(touch_read_timer);
-            }
+            vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(delay_ms)));
         }
     }
 }

@@ -23,7 +23,6 @@ public:
     using HomeRequest = bool (*)(void*, const char*);
     using FooterRequest = bool (*)(void*, const char*, const char*, std::size_t);
     using BrightnessChange = void (*)(void*, unsigned);
-    using NavigationClick = void (*)(void*, const char*);
     explicit DemoUI(uint8_t* icons) : icons_(icons) {}
     void create(lv_obj_t* screen);
     void set_profile_page(const ProfilePageProtocol& page, std::string_view transfer_id);
@@ -64,7 +63,6 @@ public:
     void set_display_brightness(unsigned percent);
     unsigned display_brightness() const { return display_brightness_; }
     void set_brightness_handler(BrightnessChange handler, void* context);
-    void set_navigation_click_handler(NavigationClick handler, void* context);
 
 private:
     static void next_event(lv_event_t* event);
@@ -86,7 +84,6 @@ private:
     void update_home_clock();
     void next();
     void previous();
-    void trace_navigation_click(const char* kind);
 
     Navigation<3> navigation_;
     ProfileTouch profile_touch_;
@@ -99,8 +96,6 @@ private:
     unsigned applied_brightness_ = 100;
     BrightnessChange brightness_change_ = nullptr;
     void* brightness_context_ = nullptr;
-    NavigationClick navigation_click_ = nullptr;
-    void* navigation_click_context_ = nullptr;
     lv_obj_t* page_label_ = nullptr;
     lv_obj_t* page_number_label_ = nullptr;
     lv_obj_t* page_button_ = nullptr;

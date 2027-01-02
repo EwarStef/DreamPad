@@ -557,17 +557,6 @@ void DemoUI::set_brightness_handler(BrightnessChange handler, void* context)
     brightness_context_ = context;
 }
 
-void DemoUI::set_navigation_click_handler(NavigationClick handler, void* context)
-{
-    navigation_click_ = handler;
-    navigation_click_context_ = context;
-}
-
-void DemoUI::trace_navigation_click(const char* kind)
-{
-    if (navigation_click_) navigation_click_(navigation_click_context_, kind);
-}
-
 void DemoUI::brightness_event(lv_event_t* event)
 {
     auto& self = ui(event);
@@ -927,7 +916,6 @@ void DemoUI::home_event(lv_event_t* event)
 {
     auto& self = ui(event);
     if (!self.profile_active_) return;
-    self.trace_navigation_click("home");
     const bool sent = self.home_request_ &&
         self.home_request_(self.home_request_context_, self.profile_transfer_id_.data());
     if (!sent) {
@@ -964,7 +952,6 @@ void DemoUI::footer_event(lv_event_t* event)
     footer_press_guard::Press press{};
     if (!self.footer_press_.release(self.profile_transfer_id_.data(), self.footer_revision_.data(), slot, press))
         return;
-    self.trace_navigation_click(slot == 0 ? "footer0" : "footer1");
     const bool sent = self.footer_request_ &&
         self.footer_request_(self.footer_request_context_, press.page.data(), press.footer.data(), slot);
     if (!sent) {
@@ -975,6 +962,10 @@ void DemoUI::footer_event(lv_event_t* event)
 
 void DemoUI::set_profile_page(const ProfilePageProtocol& page, std::string_view transfer_id)
 {
+    if (!page.renderable()) {
+        ESP_LOGE(kTag, "Cannot render a verification-only page");
+        return;
+    }
     footer_press_.cancel();
     const bool same_layout = profile_active_ && home_ == page.home() && health_ == page.health();
     uint32_t dirty_tiles = same_layout ? 0 : UINT32_MAX;
@@ -1351,19 +1342,8 @@ void DemoUI::previous()
     }
 }
 
-void DemoUI::next_event(lv_event_t* event)
-{
-    auto& self = ui(event);
-    self.trace_navigation_click("next");
-    self.next();
-}
-
-void DemoUI::previous_event(lv_event_t* event)
-{
-    auto& self = ui(event);
-    self.trace_navigation_click("previous");
-    self.previous();
-}
+void DemoUI::next_event(lv_event_t* event) { ui(event).next(); }
+void DemoUI::previous_event(lv_event_t* event) { ui(event).previous(); }
 
 void DemoUI::gesture_event(lv_event_t* event)
 {

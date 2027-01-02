@@ -26,6 +26,27 @@ def _registry_path(profile_path: Path) -> Path:
     return profile_path.parent / "plugins.json"
 
 
+def _icon_root(identifier: str, directory: str) -> Path:
+    program = identifier.rsplit(".", 1)[-1]
+    reserved = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                *(f"lpt{i}" for i in range(1, 10))}
+    if program in reserved:
+        program = f"{program}-plugin"
+    return Path(__file__).resolve().parent / "assets" / program / directory
+
+
+def _is_icon(name: str) -> bool:
+    return name.startswith("assets/") and name.lower().endswith(".png")
+
+
+def _write_package_files(package: PluginPackage, root: Path, icon_root: Path) -> None:
+    for name, content in package.files.items():
+        target = icon_root / name[7:] if _is_icon(name) else root.joinpath(*name.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as file:
+            file.write(content)
+
+
 def installed_plugins(profile_path: Path) -> list[InstalledPlugin]:
     path = _registry_path(profile_path)
     if not path.exists():
@@ -80,7 +101,7 @@ def _save_registry(profile_path: Path, records: list[InstalledPlugin]) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _create_profile(package: PluginPackage, asset_root: Path) -> Profile:
+def _create_profile(package: PluginPackage, asset_root: Path, icon_root: Path) -> Profile:
     template = package.profile
     if template is None:
         raise ValueError("The extension does not contain a profile.")
@@ -88,7 +109,8 @@ def _create_profile(package: PluginPackage, asset_root: Path) -> Profile:
     buttons = tuple(replace(
         button,
         id=button_ids[button.id],
-        icon=str(asset_root / button.icon) if button.icon.startswith("assets/") else button.icon,
+        icon=str(icon_root / button.icon[7:])
+        if button.icon.startswith("assets/") else button.icon,
         script_path=str(asset_root / button.script_path) if button.script_path else "",
     ) for button in template.buttons)
     pages = tuple(replace(
@@ -114,11 +136,14 @@ def installed_actions(profile_path: Path) -> list[PluginAction]:
             raise ValueError(f"Installed action extension {record.name} does not match its registry.")
         for action in package.actions:
             button = action.button
+            icon_root = _icon_root(record.identifier, record.asset_directory)
+            legacy_icon = root / button.icon
             actions.append(replace(
                 action,
                 identifier=f"{record.identifier}:{action.identifier}",
                 button=replace(button,
-                               icon=str(root / button.icon) if button.icon.startswith("assets/") else button.icon,
+                               icon=str(legacy_icon if legacy_icon.is_file() else icon_root / button.icon[7:])
+                               if button.icon.startswith("assets/") else button.icon,
                                script_path=str(root / button.script_path)),
             ))
     return actions
@@ -134,17 +159,17 @@ def install_package(
     if package.kind == "action":
         directory = uuid4().hex
         root = profile_path.parent / "plugin-assets" / directory
+        icon_root = _icon_root(package.identifier, directory)
         root.mkdir(parents=True, exist_ok=False)
         try:
-            for name, content in package.files.items():
-                target = root.joinpath(*name.split("/"))
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(content)
+            _write_package_files(package, root, icon_root)
             (root / "package.zip").write_bytes(data)
             record = InstalledPlugin(package.identifier, package.version, package.name, "action", directory, "action")
             _save_registry(profile_path, [*records, record])
         except (OSError, ValueError):
             shutil.rmtree(root)
+            if icon_root.exists():
+                shutil.rmtree(icon_root)
             raise
         return profiles
     if package.profile is None:
@@ -158,7 +183,8 @@ def install_package(
 
     directory = uuid4().hex
     root = profile_path.parent / "plugin-assets" / directory
-    new_profile = _create_profile(package, root)
+    icon_root = _icon_root(package.identifier, directory)
+    new_profile = _create_profile(package, root, icon_root)
     updated = [
         replace(profile, executables=tuple(name for name in profile.executables if name.casefold() not in executable_names))
         if transfer_executables else profile for profile in profiles
@@ -166,14 +192,12 @@ def install_package(
     encode(updated)
     root.mkdir(parents=True, exist_ok=False)
     try:
-        for name, content in package.files.items():
-            target = root.joinpath(*name.split("/"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as file:
-                file.write(content)
+        _write_package_files(package, root, icon_root)
         save(profile_path, updated)
     except (OSError, ValueError):
         shutil.rmtree(root)
+        if icon_root.exists():
+            shutil.rmtree(icon_root)
         raise
     record = InstalledPlugin(package.identifier, package.version, package.name, new_profile.id, directory)
     try:
@@ -184,6 +208,8 @@ def install_package(
         except (OSError, ValueError) as rollback_exc:
             raise OSError(f"Cannot save extension registry ({exc}); profile rollback failed: {rollback_exc}") from rollback_exc
         shutil.rmtree(root)
+        if icon_root.exists():
+            shutil.rmtree(icon_root)
         raise OSError(f"Cannot save extension registry: {exc}") from exc
     return updated
 
@@ -213,6 +239,8 @@ def update_package(
     old_root = (profile_path.parent / "plugin-assets" / record.asset_directory).absolute()
     directory = uuid4().hex
     new_root = (profile_path.parent / "plugin-assets" / directory).absolute()
+    old_icon_root = _icon_root(record.identifier, record.asset_directory).absolute()
+    icon_root = _icon_root(package.identifier, directory).absolute()
 
     def update_reference(value: str) -> str:
         if not value or not Path(value).is_absolute():
@@ -220,11 +248,16 @@ def update_package(
         try:
             relative = Path(value).relative_to(old_root)
         except ValueError:
-            return value
-        name = relative.as_posix()
+            try:
+                relative = Path(value).relative_to(old_icon_root)
+            except ValueError:
+                return value
+            name = f"assets/{relative.as_posix()}"
+        else:
+            name = relative.as_posix()
         if name not in package.files:
             raise ValueError(f"The update is missing a referenced extension file: {name}")
-        return str(new_root.joinpath(*relative.parts))
+        return str(icon_root / name[7:] if _is_icon(name) else new_root.joinpath(*name.split("/")))
 
     updated = [
         replace(profile, buttons=tuple(
@@ -238,16 +271,14 @@ def update_package(
     encode(updated)
     new_root.mkdir(parents=True, exist_ok=False)
     try:
-        for name, content in package.files.items():
-            target = new_root.joinpath(*name.split("/"))
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("xb") as file:
-                file.write(content)
+        _write_package_files(package, new_root, icon_root)
         if package.kind == "action":
             (new_root / "package.zip").write_bytes(data)
         save(profile_path, updated)
     except (OSError, ValueError):
         shutil.rmtree(new_root)
+        if icon_root.exists():
+            shutil.rmtree(icon_root)
         raise
     replacement = InstalledPlugin(package.identifier, package.version, package.name, record.profile_id, directory, record.kind)
     try:
@@ -258,6 +289,8 @@ def update_package(
         except (OSError, ValueError) as rollback_exc:
             raise OSError(f"Cannot save extension registry ({exc}); profile rollback failed: {rollback_exc}") from rollback_exc
         shutil.rmtree(new_root)
+        if icon_root.exists():
+            shutil.rmtree(icon_root)
         raise OSError(f"Cannot save extension registry: {exc}") from exc
     return updated
 

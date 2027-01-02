@@ -18,6 +18,72 @@ def freecad_package():
     return build_freecad_package()
 
 
+@pytest.fixture(autouse=True)
+def isolate_icon_storage(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        plugin_install, "_icon_root",
+        lambda identifier, directory: tmp_path / "application-assets" / identifier.rsplit(".", 1)[-1] / directory,
+    )
+
+
+def test_update_changes_only_icons_owned_by_updated_package(tmp_path, freecad_package):
+    path = tmp_path / "profiles.json"
+    external_icon = tmp_path / "personal.png"
+    external_icon.write_bytes(b"personal")
+    original = [new_profile("Home")]
+    save(path, original)
+    profiles = install_package(freecad_package, original, path)
+    old_icon = Path(profiles[-1].buttons[0].icon)
+    assert old_icon.parent.parent.name == "freecad"
+    profiles[0] = arrange_buttons(profiles[0], (
+        Button("personal", "Personal", icon=str(external_icon)),
+        replace(profiles[-1].buttons[0], id="copied"),
+    ), 0)
+    save(path, profiles)
+    output = BytesIO()
+    with ZipFile(BytesIO(freecad_package)) as source, ZipFile(output, "w", ZIP_DEFLATED) as dest:
+        for name in source.namelist():
+            contents = source.read(name)
+            if name == "manifest.json":
+                manifest = json.loads(contents)
+                manifest["version"] = "1.0.3"
+                contents = json.dumps(manifest).encode()
+            dest.writestr(name, contents)
+    updated = update_package(output.getvalue(), profiles, path)
+    assert updated[0].buttons[0].icon == str(external_icon)
+    new_icon = Path(updated[-1].buttons[0].icon)
+    assert updated[0].buttons[1].icon == str(new_icon)
+    assert new_icon != old_icon and new_icon.read_bytes() == old_icon.read_bytes()
+
+
+def test_update_moves_legacy_plugin_icon_without_touching_other_icons(tmp_path, freecad_package):
+    path = tmp_path / "profiles.json"
+    original = [new_profile("Home")]
+    save(path, original)
+    profiles = install_package(freecad_package, original, path)
+    record = installed_plugins(path)[0]
+    original_icon = Path(profiles[-1].buttons[0].icon)
+    legacy_icon = tmp_path / "plugin-assets" / record.asset_directory / "assets" / original_icon.name
+    legacy_icon.parent.mkdir(parents=True, exist_ok=True)
+    legacy_icon.write_bytes(original_icon.read_bytes())
+    button = replace(profiles[-1].buttons[0], icon=str(legacy_icon))
+    profiles[-1] = replace(profiles[-1], buttons=(button, *profiles[-1].buttons[1:]))
+    save(path, profiles)
+    output = BytesIO()
+    with ZipFile(BytesIO(freecad_package)) as source, ZipFile(output, "w", ZIP_DEFLATED) as dest:
+        for name in source.namelist():
+            contents = source.read(name)
+            if name == "manifest.json":
+                manifest = json.loads(contents)
+                manifest["version"] = "1.0.3"
+                contents = json.dumps(manifest).encode()
+            dest.writestr(name, contents)
+    updated = update_package(output.getvalue(), profiles, path)
+    new_icon = Path(updated[-1].buttons[0].icon)
+    assert new_icon != legacy_icon and new_icon.read_bytes() == legacy_icon.read_bytes()
+    assert new_icon.parent.parent.name == "freecad"
+
+
 def test_install_and_uninstall_preserving_profile_and_icons(tmp_path, freecad_package):
     path = tmp_path / "profiles.json"
     original = [new_profile("Home"), new_profile("CAD", ("freecad.exe",))]

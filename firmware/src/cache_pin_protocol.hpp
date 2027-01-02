@@ -19,7 +19,7 @@ struct Result {
 
 class Protocol {
 public:
-    constexpr Result consume(std::string_view line, std::string_view nonce, std::string_view displayed, PageCache& cache)
+    Result consume(std::string_view line, std::string_view nonce, std::string_view displayed, PageCache& cache)
     {
         constexpr std::string_view prefix = "DREAMPAD/1 CACHE_PIN_";
         if (!line.starts_with(prefix)) return {};
@@ -49,7 +49,7 @@ public:
             return {Type::next, fields[3], 0};
         }
         if (!active_) {
-            if (command != "COMMIT" || !last_revision_ || !last_pins_current_) return {};
+            if (command != "COMMIT" || !last_revision_) return {};
             std::array<std::string_view, 5> fields{};
             uint32_t revision = 0;
             if (!health_protocol::split(line, fields) || fields[0] != "DREAMPAD/1" ||
@@ -96,30 +96,22 @@ public:
             last_nonce_ = nonce_;
             last_transfer_ = transfer_;
             last_displayed_ = displayed_;
-            last_pins_current_ = true;
             active_ = false;
             return {Type::committed, fields[3], received_};
         }
         return {};
     }
 
-    constexpr bool clear_pins(PageCache& cache)
+    bool reset_session(PageCache& cache)
     {
         active_ = false;
-        std::array<std::string_view, PageCache::capacity> empty{};
-        if (!cache.set_pinned(empty, 0)) return false;
-        last_pins_current_ = false;
-        return true;
-    }
-
-    constexpr bool reset_session(PageCache& cache)
-    {
         last_revision_ = 0;
-        return clear_pins(cache);
+        std::array<std::string_view, PageCache::capacity> empty{};
+        return cache.set_pinned(empty, 0);
     }
 
 private:
-    constexpr Result invalid()
+    Result invalid()
     {
         active_ = false;
         return {Type::invalid};
@@ -137,7 +129,6 @@ private:
     uint32_t expected_ = 0;
     uint32_t received_ = 0;
     uint32_t last_count_ = 0;
-    bool last_pins_current_ = false;
     bool active_ = false;
 };
 }

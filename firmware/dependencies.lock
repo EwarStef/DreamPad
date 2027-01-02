@@ -22,12 +22,18 @@ dependencies:
     source:
       type: idf
     version: 5.4.0
+  joltwallet/littlefs:
+    component_hash: 98b5f96bcfbbfad65630fc3c47374e1b0da438c85432f76c7f4676010247576b
+    source:
+      service_url: https://api.components.espressif.com/
+      type: service
+    version: 1.23.4
   lvgl/lvgl:
     component_hash: 096c69af22eaf8a2b721e3913da91918c5e6bf1a762a113ec01f401aa61337a0
     source:
       service_url: https://api.components.espressif.com/
       type: service
     version: 9.2.2
-manifest_hash: 31f0f945a4be7c6d592555b646707526af05d46ec3f65f2291a395d1f42bc5cc
+manifest_hash: 9d29b5c8facd416b8a4e35ac41df52ec88b83acce3cb645a9d2f549629f508f1
 target: esp32s3
 version: 1.0.0
